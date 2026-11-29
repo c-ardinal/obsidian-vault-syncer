@@ -25,6 +25,8 @@
  *   deleted meanwhile, is kept and pushed (with its parent), not removed with it
  * - two folders swapped through a temporary name: each keeps its own subfolders
  *   on the other device
+ * - a note replaced by an empty folder of the same name: the other device gets
+ *   the folder once the note is gone, and does not delete it from the cloud
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -349,5 +351,23 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["A/", "A/InsideB/", "B/", "B/InsideA/", "Keep.md"]);
         expect(folders(b)).toEqual(["A", "A/InsideB", "B", "B/InsideA"]);
         expect(folders(a)).toEqual(["A", "A/InsideB", "B", "B/InsideA"]);
+    });
+
+    it("a note replaced by an empty folder of the same name arrives as the folder", async () => {
+        const { make, sync, syncAll, cloud, folders, files } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.userCreate("Box.md", "box");
+        await syncAll([a, b]);
+        await a.ops.remove("Box.md");
+        await a.ops.createFolder("Box.md");
+        await sync(a);
+        await sync(b);
+        await sync(b, true);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Box.md/", "Keep.md"]);
+        expect(files(b)).toEqual({ "Keep.md": "keep" });
+        expect(folders(b)).toEqual(["Box.md"]);
     });
 });

@@ -692,6 +692,10 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                 const stat = await ctx.vault.stat(path);
                 if (stat) {
                     if (stat.type === "folder") {
+                        // A synced note had this name (deleted, then a folder made under
+                        // it): the note goes from the cloud too. Taken for the folder only,
+                        // the note stayed in the cloud beside it for good.
+                        if (ctx.index[path]?.fileId && !deleteQueue.includes(path)) deleteQueue.push(path);
                         const oldPath = ctx.pendingFolderMoves.get(path);
                         if (oldPath) {
                             try {

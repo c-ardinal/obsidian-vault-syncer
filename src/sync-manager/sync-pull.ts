@@ -1,4 +1,11 @@
-import { followFolderChanges, knownCloudFolders, oweFolderListing, reconcileFolderTree, removeFoldersGoneFromCloud } from "./folder-sync";
+import {
+    followFolderChanges,
+    knownCloudFolders,
+    makeFoldersNotMade,
+    oweFolderListing,
+    reconcileFolderTree,
+    removeFoldersGoneFromCloud,
+} from "./folder-sync";
 import { capabilitiesOf, type CloudChanges, type CloudFile } from "../types/adapter";
 import { noteRecordChange } from "./device-registry";
 import { isQuietCycle, takePeekedChanges } from "./change-peek";
@@ -764,6 +771,7 @@ export async function smartPull(ctx: SyncContext): Promise<boolean> {
         return changed;
     } finally {
         await removeFoldersGoneFromCloud(ctx);
+        await makeFoldersNotMade(ctx);
         const inCloud = knownCloudFolders(ctx);
         await removeVacatedFolders(ctx, inCloud && ((f) => inCloud.has(ctx.caseInsensitiveFs ? pathKey(f) : f)));
     }

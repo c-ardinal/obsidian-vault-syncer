@@ -45,7 +45,7 @@ interface FolderState {
     displaced: Map<string, string>;
     /**
      * Known cloud folders not made here: out of the sync on this device when they
-     * arrived. Not missing here (deleted), made by the scan once in the sync again.
+     * arrived, or a file had their name (or a parent's) here. Not missing here (deleted), made by the scan once in the sync again.
      * Without it, a folder first seen while left out and then let in was taken for
      * one deleted here, and the push deleted it on every device.
      */
@@ -230,7 +230,9 @@ async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string
     const places: [string, string][] = [[id, path], ...moved.map(([i, p]): [string, string] => [i, p])];
     const from = new Map<string, string | undefined>([[id, before], ...moved.map(([i, , o]): [string, string] => [i, o])]);
     for (const [placeId, p] of places) {
-        if (outOfScope(ctx, p)) {
+        // A file here holds its name (a note replaced by a folder of that name, its
+        // deletion later in this pull): made once the file is gone
+        if (outOfScope(ctx, p) || (await fileInTheWay(ctx, p))) {
             s.notMade.add(placeId);
             continue;
         }
@@ -442,9 +444,31 @@ export async function removeFoldersGoneFromCloud(ctx: SyncContext): Promise<void
     }
 }
 
+/** A file (not a folder) at this path or one of its parents */
+async function fileInTheWay(ctx: SyncContext, path: string): Promise<boolean> {
+    const parts = path.split("/");
+    for (let i = 1; i <= parts.length; i++) {
+        const st = await ctx.vault.stat(parts.slice(0, i).join("/"));
+        if (!st) return false;
+        if (st.type !== "folder") return true;
+    }
+    return false;
+}
+
 /**
- * Known cloud folders not made here (left out when they arrived) that are in the
- * sync now (settings changed): made here, as a pull would have made them. One that
+ * Known cloud folders made here at the end of a pull: the file that had the name
+ * was taken away by it (a note replaced by a folder of that name).
+ */
+export async function makeFoldersNotMade(ctx: SyncContext): Promise<void> {
+    const s = state.get(ctx);
+    if (!s || s.notMade.size === 0) return;
+    await makeFoldersLetIn(ctx, s);
+}
+
+/**
+ * Known cloud folders not made here (left out when they arrived, or a file had the
+ * name) that can be now (settings changed, the file gone): made here, as a pull
+ * would have made them. One that
  * cannot be made stays not made, tried again by the next scan.
  */
 async function makeFoldersLetIn(ctx: SyncContext, s: FolderState): Promise<void> {
@@ -454,7 +478,7 @@ async function makeFoldersLetIn(ctx: SyncContext, s: FolderState): Promise<void>
             s.notMade.delete(id);
             continue;
         }
-        if (outOfScope(ctx, p) || localChangePending(ctx, p)) continue;
+        if (outOfScope(ctx, p) || localChangePending(ctx, p) || (await fileInTheWay(ctx, p))) continue;
         try {
             if (await makeLocalFolder(ctx, p)) await ctx.log(`[Folders] Made folder now in the sync: ${p}`, "debug");
             s.notMade.delete(id);
