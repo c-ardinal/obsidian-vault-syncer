@@ -2,6 +2,7 @@ import { TFile, type TAbstractFile } from "obsidian";
 import { SyncManager, type SyncManagerSettings, type SyncTrigger } from "../../src/sync-manager";
 import { RevisionCache } from "../../src/services/revision-cache";
 import { BackgroundTransferQueue } from "../../src/sync-manager/background-transfer";
+import { pendingPullsOf } from "../../src/sync-manager/sync-helpers";
 import type { INotificationService } from "../../src/services/notification-service";
 import type { CloudAdapter } from "../../src/types/adapter";
 import type { ICryptoEngine } from "../../src/encryption/interfaces";
@@ -538,6 +539,8 @@ export class SimDevice {
             joined: this.joined,
             syncState: this.ctx.syncState,
             dirtyPaths: [...this.ctx.dirtyPaths.keys()],
+            /** Changes the pull could not apply yet, retried by the next sync */
+            pendingPulls: [...pendingPullsOf(this.ctx).values()].map((p) => p.file.path),
             pendingConflicts: Object.entries(this.ctx.localIndex)
                 .filter(([, e]: any) => e.pendingConflict)
                 .map(([p]) => p),

@@ -979,6 +979,9 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
                     // Still holding work back (a missing file waits a few seconds for a
                     // late rename event): not quiet yet.
                     if ((d.describe() as { dirtyPaths: string[] }).dirtyPaths.length > 0) changed = true;
+                    // A change the pull could not apply (a page read before the file
+                    // was deleted, its download then not found) is retried next sync
+                    if ((d.describe() as { pendingPulls: string[] }).pendingPulls.length > 0) changed = true;
                 }
                 if (failures.length) break;
                 if (!changed) {
