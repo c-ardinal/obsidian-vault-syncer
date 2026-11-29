@@ -21,6 +21,8 @@
  * - an empty folder renamed in letter case only follows on a case-insensitive disk
  * - a folder that left the cloud and could not be removed here (busy) is removed
  *   later, not pushed back
+ * - a folder made here while the app was closed, inside one another device
+ *   deleted meanwhile, is kept and pushed (with its parent), not removed with it
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -301,5 +303,25 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["Keep.md"]);
         expect(folders(a)).toEqual([]);
         expect(folders(b)).toEqual([]);
+    });
+
+    it("a folder made here while closed inside one deleted elsewhere is kept", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("Box");
+        await syncAll([a, b]);
+        expect(folders(b)).toEqual(["Box"]);
+        // Made on B with no vault event (app closed); Box deleted on A meanwhile
+        await b.vaultAdapter.mkdir("Box/New");
+        await a.ops.rmdir("Box", true);
+        await sync(a);
+        // B starts: the pull (Box left the cloud) runs before the scan finds Box/New
+        await sync(b, true);
+        await syncAll([a, b]);
+        expect(folders(b)).toEqual(["Box", "Box/New"]);
+        expect(cloud()).toEqual(["Box/", "Box/New/", "Keep.md"]);
+        expect(folders(a)).toEqual(["Box", "Box/New"]);
     });
 });

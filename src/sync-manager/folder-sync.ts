@@ -392,6 +392,11 @@ export async function removeFoldersGoneFromCloud(ctx: SyncContext): Promise<void
     // Waiting on a change here (a move or a new folder to push): looked at again later
     const waits = (p: string) => ctx.dirtyPaths.has(p) || localChangePending(ctx, p);
     const keep = (p: string) => still.has(keyOf(ctx, p)) || outOfScope(ctx, p) || waits(p);
+    const left = new Set([...s.gone.keys()].map((p) => keyOf(ctx, p)));
+    // A folder inside that did not leave the cloud with it was made here (while the
+    // app was closed: the scan that finds it runs after this pull). Taken with the
+    // folder around it, it was lost; kept, the push brings it (and its parents) to the cloud.
+    const keepInside = (p: string) => keep(p) || !left.has(keyOf(ctx, p));
     for (const path of [...s.gone.keys()].sort((a, b) => b.length - a.length)) {
         if (waits(path) && !still.has(keyOf(ctx, path))) continue;
         if (keep(path)) {
@@ -399,7 +404,7 @@ export async function removeFoldersGoneFromCloud(ctx: SyncContext): Promise<void
             continue;
         }
         try {
-            if (await removeLocalFolderIfEmpty(ctx, path, keep)) {
+            if (await removeLocalFolderIfEmpty(ctx, path, keepInside)) {
                 await ctx.log(`[Folders] Removed folder that left the cloud: ${path}`, "debug");
             }
             // Still holding a file (a note to push, or one a later pull takes
