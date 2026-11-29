@@ -902,7 +902,18 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                             // (One moved in here and not pushed yet is moved by its own move.)
                             const ownMove = (f: string) => [...ctx.pendingFolderMoves.keys()].some((t) => t !== path && (f === t || f.startsWith(t + "/")));
                             const made = oldPath ? [path, ...(await localFoldersUnder(ctx, path)).filter((f) => !ownMove(f))] : [path];
-                            await noteFoldersInCloud(ctx, await ctx.adapter.ensureFoldersExist(made));
+                            let ids;
+                            try {
+                                ids = await ctx.adapter.ensureFoldersExist(made);
+                            } catch (first) {
+                                // Asked once more right away (it finds what is there): the
+                                // response may be lost with the folder made. Unknown here, the
+                                // folder renamed again before the retry stayed in the cloud
+                                // at this name (empty, on every other device).
+                                await ctx.log(`[Smart Push] Folder ${path} not confirmed, asked again: ${String(first)}`, "debug");
+                                ids = await ctx.adapter.ensureFoldersExist(made);
+                            }
+                            await noteFoldersInCloud(ctx, ids);
                             ctx.logger.markActionTaken();
                             await ctx.log(`[Smart Push] Synced folder: ${path}`, "info");
                             ctx.dirtyPaths.delete(path);

@@ -75,6 +75,8 @@
  *   deletion is pushed next
  * - new folders renamed before their first push, the rename seen by the vault
  *   events only after that push started: the folders inside are pushed too
+ * - a new folder renamed, its creation's response lost, renamed back before the
+ *   retry: no folder is left in the cloud at the name in between
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -1036,5 +1038,37 @@ describe("folder and file operations between devices (folders checked too)", () 
         }
         expect(cloud()).toEqual(["Archive 2/", "Archive 2/box/", "Archive 2/box/inner/", "Keep.md"]);
         expect(folders(a)).toEqual(["Archive 2", "Archive 2/box", "Archive 2/box/inner"]);
+    });
+
+    it("a new folder renamed back after its creation's response was lost leaves nothing behind", async () => {
+        const { make, sync, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await sync(a);
+        await sync(b);
+        await a.ops.createFolder("sub");
+        await a.ops.rename("sub", "moved");
+        const ad = (a as unknown as { ctx: { adapter: { ensureFoldersExist(p: string[], ...x: unknown[]): Promise<unknown> } } }).ctx.adapter;
+        const ensure = ad.ensureFoldersExist.bind(ad);
+        let lost = false;
+        ad.ensureFoldersExist = async (p: string[], ...x: unknown[]) => {
+            const got = await ensure(p, ...x);
+            if (!lost && p.includes("moved")) {
+                lost = true;
+                throw new Error("response lost");
+            }
+            return got;
+        };
+        await sync(a);
+        ad.ensureFoldersExist = ensure;
+        expect(lost).toBe(true);
+        await a.ops.rename("moved", "sub");
+        for (let i = 0; i < 3; i++) {
+            await sync(a);
+            await sync(b);
+        }
+        expect(cloud()).toEqual(["Keep.md", "sub/"]);
+        expect(folders(b)).toEqual(["sub"]);
     });
 });
