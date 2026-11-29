@@ -12,9 +12,15 @@
  * - a folder deleted with subfolders: gone everywhere
  * - a device joining later gets the empty folders too
  * - a full vault scan afterwards brings nothing back
+ * - the tree listing owed after a new change-feed cursor is tried again when it
+ *   failed (folder changes before the cursor still arrive)
+ * - a folder inside a folder this device leaves out (media toggle) is not taken
+ *   for one deleted here by the scan: it stays in the cloud and on both devices
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
+import { drive } from "./simulation";
+import { scanLocalFolders } from "../../src/sync-manager/folder-sync";
 
 describe("folder and file operations between devices (folders checked too)", () => {
     afterEach(() => {
@@ -177,5 +183,55 @@ describe("folder and file operations between devices (folders checked too)", () 
         const c = await make("C");
         await syncAll([a, c]);
         expect(folders(c)).toEqual(["Box", "Box/inner", "Empty"]);
+    });
+
+    it("a failed tree listing after a new change-feed cursor is tried again", async () => {
+        const { make, sync, syncAll, folders } = await setup();
+        const a = await make("A");
+        let failListing = false;
+        const b = await make("B", (adapter) => {
+            const list = adapter.listFolders!.bind(adapter);
+            adapter.listFolders = async () => {
+                if (failListing) throw new Error("network down (test)");
+                return list();
+            };
+        });
+        await a.userCreate("Keep.md", "keep");
+        await syncAll([a, b]);
+        await a.ops.createFolder("Made");
+        await sync(a);
+        // The feed restarts on B (vault folder replaced, cursor lost): changes before
+        // the new cursor come only from the tree listing, which fails this time
+        (b as unknown as { ctx: { startPageToken: string | null } }).ctx.startPageToken = null;
+        failListing = true;
+        await vi.advanceTimersByTimeAsync(50);
+        await drive(b.startSync("manual-sync"), 600_000);
+        failListing = false;
+        expect(folders(b)).toEqual([]);
+        await sync(b);
+        expect(folders(b)).toEqual(["Made"]);
+    });
+
+    it("a folder inside one this device leaves out is not taken for one deleted here", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("Pictures.png");
+        await a.ops.createFolder("Pictures.png/Empty");
+        await syncAll([a, b]);
+        expect(folders(b)).toEqual(["Pictures.png", "Pictures.png/Empty"]);
+        // B leaves images and media out: "Pictures.png" is left out by its name,
+        // "Pictures.png/Empty" alone is not
+        b.settings.syncImagesAndMedia = false;
+        // Not taken for a folder deleted here (only the push's check that the folder
+        // still exists kept it in the cloud)
+        const sc = (b as unknown as { ctx: Parameters<typeof scanLocalFolders>[0] }).ctx;
+        expect(await scanLocalFolders(sc)).toEqual({ added: [], missing: [] });
+        await sync(b, true);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Keep.md", "Pictures.png/", "Pictures.png/Empty/"]);
+        expect(folders(a)).toEqual(["Pictures.png", "Pictures.png/Empty"]);
+        expect(folders(b)).toEqual(["Pictures.png", "Pictures.png/Empty"]);
     });
 });

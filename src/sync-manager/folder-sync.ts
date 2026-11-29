@@ -43,6 +43,13 @@ interface FolderState {
      * when they arrive elsewhere.
      */
     displaced: Map<string, string>;
+    /**
+     * The whole tree is to be listed (the change feed restarted from a new cursor:
+     * folder changes before it are not in the feed). Saved, and cleared only once a
+     * listing succeeded: a listing that failed was never tried again, the next sync
+     * found the tree known and the new cursor saved.
+     */
+    listingOwed?: boolean;
     /** Changed since the local index was last saved (not saved itself) */
     changed?: boolean;
 }
@@ -54,9 +61,18 @@ export function mirrorsFolders(ctx: Pick<SyncContext, "adapter">): boolean {
     return typeof ctx.adapter.listFolders === "function";
 }
 
-/** Folders outside the sync: hidden ones (config folder) and those left out by settings */
+/**
+ * Folders outside the sync: hidden ones (config folder) and those left out by
+ * settings, with everything inside them. A rule can leave out a folder but not
+ * its subfolders (`Pictures.png` by the media toggle, not `Pictures.png/Empty`):
+ * the scan does not go into a left-out folder, so a subfolder judged alone was
+ * taken for one deleted here, and the push deleted it in the cloud.
+ */
 function outOfScope(ctx: SyncContext, path: string): boolean {
-    return path.split("/").some((part) => part.startsWith(".")) || shouldIgnore(ctx, path);
+    const parts = path.split("/");
+    if (parts.some((part) => part.startsWith("."))) return true;
+    for (let i = 1; i <= parts.length; i++) if (shouldIgnore(ctx, parts.slice(0, i).join("/"))) return true;
+    return false;
 }
 
 export function restoreCloudFolders(ctx: object, saved: unknown): void {
@@ -83,19 +99,27 @@ export function restoreCloudFolders(ctx: object, saved: unknown): void {
     if (savedDisplaced && typeof savedDisplaced === "object") {
         for (const [id, path] of Object.entries(savedDisplaced as Record<string, unknown>)) if (typeof path === "string") displaced.set(id, path);
     }
-    state.set(ctx, { known, gone, moves, displaced });
+    state.set(ctx, { known, gone, moves, displaced, listingOwed: (s as { listingOwed?: unknown }).listingOwed === true });
 }
 
 export function cloudFoldersSnapshot(
     ctx: object,
 ):
-    | { known: Record<string, string>; gone: Record<string, string>; moves: Record<string, string>; displaced: Record<string, string> }
+    | {
+          known: Record<string, string>;
+          gone: Record<string, string>;
+          moves: Record<string, string>;
+          displaced: Record<string, string>;
+          listingOwed?: true;
+      }
     | undefined {
     const s = state.get(ctx);
     if (!s) return undefined;
     const pending = (ctx as { pendingFolderMoves?: Map<string, string> }).pendingFolderMoves;
     for (const to of [...s.moves.keys()]) if (!pending?.has(to)) s.moves.delete(to);
-    return { known: Object.fromEntries(s.known), gone: Object.fromEntries(s.gone), moves: Object.fromEntries(s.moves), displaced: Object.fromEntries(s.displaced) };
+    return { known: Object.fromEntries(s.known), gone: Object.fromEntries(s.gone), moves: Object.fromEntries(s.moves), displaced: Object.fromEntries(s.displaced),
+        ...(s.listingOwed ? { listingOwed: true as const } : {}),
+    };
 }
 
 /**
@@ -291,13 +315,26 @@ async function saveIfChanged(ctx: SyncContext, s: FolderState): Promise<void> {
 }
 
 /**
+ * The whole folder tree is to be listed (the change feed starts from a new
+ * cursor). Saved before the cursor is: listed on a later sync when this one fails
+ * or the app is killed first. Without a known tree it is listed anyway.
+ */
+export async function oweFolderListing(ctx: SyncContext): Promise<void> {
+    const s = state.get(ctx);
+    if (!s || s.listingOwed || !mirrorsFolders(ctx)) return;
+    s.listingOwed = true;
+    s.changed = true;
+    await saveIfChanged(ctx, s);
+}
+
+/**
  * Compare the cloud's whole folder tree with the one known here (first sync of
  * this device, or after the change feed was lost). Without a known tree every
  * cloud folder is new here.
  */
-export async function reconcileFolderTree(ctx: SyncContext, force = false): Promise<void> {
+export async function reconcileFolderTree(ctx: SyncContext): Promise<void> {
     if (!mirrorsFolders(ctx)) return;
-    if (state.get(ctx) && !force) return;
+    if (state.get(ctx) && !state.get(ctx)!.listingOwed) return;
     const listed = await ctx.adapter.listFolders!();
     const s = state.get(ctx) ?? { known: new Map<string, string>(), gone: new Map<string, string>(), moves: new Map<string, string>(), displaced: new Map<string, string>() };
     const ids = new Set(listed.map((f) => f.id));
@@ -307,6 +344,7 @@ export async function reconcileFolderTree(ctx: SyncContext, force = false): Prom
     for (const f of [...listed].sort((a, b) => a.path.split("/").length - b.path.split("/").length)) {
         await arrive(ctx, s, f.id, f.path);
     }
+    s.listingOwed = false;
     state.set(ctx, s);
     s.changed = true;
     await saveIfChanged(ctx, s);

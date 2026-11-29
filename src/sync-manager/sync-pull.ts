@@ -1,4 +1,4 @@
-import { followFolderChanges, knownCloudFolders, reconcileFolderTree, removeFoldersGoneFromCloud } from "./folder-sync";
+import { followFolderChanges, knownCloudFolders, oweFolderListing, reconcileFolderTree, removeFoldersGoneFromCloud } from "./folder-sync";
 import { capabilitiesOf, type CloudChanges, type CloudFile } from "../types/adapter";
 import { noteRecordChange } from "./device-registry";
 import { isQuietCycle, takePeekedChanges } from "./change-peek";
@@ -756,10 +756,11 @@ export async function smartPull(ctx: SyncContext): Promise<boolean> {
         // Folder changes come through the change feed. Without it (first sync of this
         // device, the feed's cursor lost, an index with no file yet: the pull compares
         // the file index instead) the folder tree is listed, after the pull took its
-        // cursor: a folder change after the listing is in the feed then.
-        const feedUnused = !ctx.startPageToken || Object.keys(ctx.index).length === 0;
+        // cursor: a folder change after the listing is in the feed then. Owed until a
+        // listing succeeds (a pull or listing that failed tries again next sync).
+        if (!ctx.startPageToken || Object.keys(ctx.index).length === 0) await oweFolderListing(ctx);
         const changed = await pullChanges(ctx);
-        await reconcileFolderTree(ctx, feedUnused);
+        await reconcileFolderTree(ctx);
         return changed;
     } finally {
         await removeFoldersGoneFromCloud(ctx);
@@ -1095,11 +1096,12 @@ export async function pullViaChangesAPI(
     firstPage?: CloudChanges,
 ): Promise<boolean> {
     if (!ctx.startPageToken) {
+        await oweFolderListing(ctx);
         ctx.startPageToken = await ctx.adapter.getStartPageToken!();
         await saveIndex(ctx);
         // Folder changes before the new cursor are not in the feed: the tree is listed
         // after it (a folder made in between is then in both, which is harmless)
-        await reconcileFolderTree(ctx, true);
+        await reconcileFolderTree(ctx);
     }
 
     let hasTotalChanges = false;
