@@ -383,9 +383,8 @@ async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string
             ctx.dirtyPaths.delete(old);
             // Inside a folder moved here (not pushed yet): here it is at the moved
             // place. Left there, it stayed as a copy of the folder made at its new place.
-            for (const [to, from] of ctx.pendingFolderMoves) {
-                if (old.startsWith(from + "/")) s.gone.set(to + old.slice(from.length), left.get(old) ?? "");
-            }
+            const here = movedHere(ctx, old);
+            if (here !== old) s.gone.set(here, left.get(old) ?? "");
         }
     }
     return true;
@@ -417,6 +416,24 @@ export async function noteFoldersInCloud(ctx: SyncContext, ids: Record<string, s
         if (path) await arrive(ctx, s, id, path, true);
     }
     await saveIfChanged(ctx, s);
+}
+
+/**
+ * Where a cloud folder is here, through the folder moves not pushed yet: each one
+ * after the one it was made in (a folder renamed inside a renamed one). Followed
+ * one move only, a folder deleted elsewhere stayed here under the inner rename.
+ */
+function movedHere(ctx: SyncContext, cloudPath: string): string {
+    let here = cloudPath;
+    const used = new Set<string>();
+    for (;;) {
+        const via = [...ctx.pendingFolderMoves]
+            .filter(([to, from]) => !used.has(to) && here.startsWith(from + "/"))
+            .sort((x, y) => y[1].length - x[1].length)[0];
+        if (!via) return here;
+        used.add(via[0]);
+        here = via[0] + here.slice(via[1].length);
+    }
 }
 
 /** Kept for the most recent folders only (a folder back after long is listed by a full scan) */
@@ -477,9 +494,8 @@ function leave(ctx: SyncContext, s: FolderState, id: string): void {
             s.gone.set(subPath, "");
             // Inside a folder moved here (not pushed yet): here it is at the moved
             // place. Left there, it stayed in the moved folder and was pushed again.
-            for (const [to, from] of ctx.pendingFolderMoves) {
-                if (subPath.startsWith(from + "/")) s.gone.set(to + subPath.slice(from.length), "");
-            }
+            const here = movedHere(ctx, subPath);
+            if (here !== subPath) s.gone.set(here, "");
         }
     }
 }

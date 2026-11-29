@@ -96,6 +96,8 @@
  *   here yet, inside): the folder is here again, also once that note is deleted
  * - a folder moved out of a folder renamed inside a folder renamed before (none
  *   pushed yet): its cloud folder is moved, with the folders inside it
+ * - a folder deleted elsewhere inside a folder renamed inside a folder renamed
+ *   before (none pushed yet): it is gone here too, not pushed again
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -1294,5 +1296,26 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["I/", "I/Empty/", "LongDestination/", "LongDestination/Renamed/"]);
         expect((await ad.getFileMetadata("I"))?.id).toBe(inner);
         expect(folders(b)).toEqual(["I", "I/Empty", "LongDestination", "LongDestination/Renamed"]);
+    });
+
+    it("a folder deleted elsewhere inside a folder renamed inside a renamed folder is gone here", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.ops.createFolder("P");
+        await a.ops.createFolder("P/Child");
+        await a.ops.createFolder("P/Child/Inner");
+        await syncAll([a, b]);
+        const ops = b.ops as unknown as { rmdir: (p: string, r: boolean) => Promise<void> };
+        await ops.rmdir("P/Child/Inner", true);
+        await sync(b);
+        await a.ops.rename("P", "LongDestination");
+        await a.ops.rename("LongDestination/Child", "LongDestination/Renamed");
+        for (let i = 0; i < 3; i++) {
+            await sync(a);
+            await sync(b);
+        }
+        expect(cloud()).toEqual(["LongDestination/", "LongDestination/Renamed/"]);
+        expect(folders(a)).toEqual(["LongDestination", "LongDestination/Renamed"]);
     });
 });
