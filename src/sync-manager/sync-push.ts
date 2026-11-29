@@ -1,4 +1,4 @@
-import { forgetFolderInCloud, knowsCloudFolderAt, knownCloudFoldersUnder, localFoldersUnder, movedFolderId, noteFoldersInCloud } from "./folder-sync";
+import { forgetFolderInCloud, knowsCloudFolderAt, knownCloudFoldersUnder, localFoldersUnder, mirrorsFolders, movedFolderId, noteFoldersInCloud } from "./folder-sync";
 import { CtxState } from "./context-state";
 import { removeRemote, RemovalDeclinedError } from "./remote-deletion";
 import { noteUploadedForRetention } from "./revision-retention";
@@ -19,6 +19,7 @@ import {
     deviceMaxFileBytes,
     exceedsDeviceSizeLimit,
     hashContent,
+    makeLocalFolder,
     noteVacatedFolder,
 } from "./file-utils";
 import { loadCommunication, saveIndex, saveLocalIndex, releaseLockAfterPush, findForeignLock, renameLocal, confirmMissingForDeletion, clearDeleteIntent, hasDeleteIntent, noteDeleteIntent, takeUnsyncedRename, peekUnsyncedRename, takeReplacedNote, noteVanishedUpload } from "./state";
@@ -264,6 +265,12 @@ async function executeFolderDeletions(
                         `[Smart Push] Folder ${folderPath} holds notes not deleted here: deleting its notes one by one`,
                         "info",
                     );
+                    // The cloud keeps the folder: here again too. Left away, it was
+                    // missing here for good once the notes kept in it were deleted
+                    // before this device pulled them (and every scan listed it again).
+                    if (mirrorsFolders(ctx) && (await makeLocalFolder(ctx, folderPath))) {
+                        await ctx.log(`[Smart Push] Folder ${folderPath} made here again (kept in the cloud)`, "debug");
+                    }
                 };
                 /** What the cloud folder held when last listed */
                 let inside = new Set<string>();

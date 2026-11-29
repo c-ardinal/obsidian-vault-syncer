@@ -92,6 +92,8 @@
  *   folders inside go from the cloud, a folder holding an image stays
  * - a folder tree moved out of the vault in Drive and back (Drive reports the top
  *   folder only): the empty folders inside come back too
+ * - a folder deleted here that the cloud keeps (a note made elsewhere, not pulled
+ *   here yet, inside): the folder is here again, also once that note is deleted
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -1216,6 +1218,8 @@ describe("folder and file operations between devices (folders checked too)", () 
             await sync(a);
         }
         expect(cloud()).toEqual(["Keep.md", "Pics/", "Pics/photo.png"]);
+        // Kept in the cloud: here again too (not listed missing by every scan)
+        expect(folders(b)).toEqual(["Pics"]);
         // C pulled the image before leaving images out: still in its index
         await c.ops.rmdir("Pics", true);
         for (let i = 0; i < 3; i++) {
@@ -1241,5 +1245,32 @@ describe("folder and file operations between devices (folders checked too)", () 
         for (let i = 0; i < 2; i++) await sync(a);
         expect(cloud()).toEqual(["Keep.md", "P/", "P/Empty/", "P/Empty/Deep/"]);
         expect(folders(a)).toEqual(["P", "P/Empty", "P/Empty/Deep"]);
+    });
+
+    it("a folder deleted here that kept a note made elsewhere is here again once that note is deleted too", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("T");
+        await syncAll([a, b]);
+        // A adds a note B has not pulled yet; B deletes the folder: the cloud keeps it
+        await a.userCreate("T/A.md", "a");
+        await sync(a);
+        const ops = b.ops as unknown as { rmdir: (p: string, r: boolean) => Promise<void> };
+        await ops.rmdir("T", true);
+        const ctx = (b as unknown as { ctx: { adapter: { getChanges: (...x: unknown[]) => Promise<unknown> } } }).ctx;
+        const getChanges = ctx.adapter.getChanges.bind(ctx.adapter);
+        ctx.adapter.getChanges = async () => ({ changes: [], newStartPageToken: undefined });
+        await sync(b);
+        ctx.adapter.getChanges = getChanges;
+        // A deletes its note before B pulled it
+        await a.ops.remove("T/A.md");
+        for (let i = 0; i < 3; i++) {
+            await sync(a);
+            await sync(b);
+        }
+        expect(cloud()).toEqual(["Keep.md", "T/"]);
+        expect(folders(b)).toEqual(["T"]);
     });
 });
