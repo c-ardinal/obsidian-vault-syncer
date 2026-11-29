@@ -9,6 +9,8 @@ import { Rng } from "./rng";
 import { drive } from "./simulation";
 import { FakeDriveServer, driveAdapterOnFakeServer } from "../helpers/fake-drive-server";
 import type { CloudAdapter } from "../../src/types/adapter";
+import type { SyncManagerSettings } from "../../src/sync-manager";
+import type { FsPersonality } from "./sim-vault";
 
 export async function setup() {
     vi.useFakeTimers({
@@ -18,13 +20,18 @@ export async function setup() {
     const rng = new Rng(31);
     vi.spyOn(Math, "random").mockImplementation(() => rng.next());
     const server = new FakeDriveServer();
-    const make = async (name: string, tamper?: (adapter: CloudAdapter) => void) => {
+    const make = async (
+        name: string,
+        tamper?: (adapter: CloudAdapter) => void,
+        opts: { fs?: FsPersonality; settings?: Partial<SyncManagerSettings> } = {},
+    ) => {
         const devRng = rng.fork(name.charCodeAt(0));
         const { adapter } = driveAdapterOnFakeServer(server);
         tamper?.(adapter as unknown as CloudAdapter);
         const dev: SimDevice = new SimDevice({
             name,
-            fs: "linux",
+            fs: opts.fs ?? "linux",
+            settings: opts.settings,
             rng: devRng,
             maxEventDelayMs: 0,
             clockSkewMs: 0,

@@ -16,6 +16,11 @@
  *   failed (folder changes before the cursor still arrive)
  * - a folder inside a folder this device leaves out (media toggle) is not taken
  *   for one deleted here by the scan: it stays in the cloud and on both devices
+ * - a folder first seen while left out here is made here once let in, not
+ *   deleted from the cloud
+ * - an empty folder renamed in letter case only follows on a case-insensitive disk
+ * - a folder that left the cloud and could not be removed here (busy) is removed
+ *   later, not pushed back
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -233,5 +238,68 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["Keep.md", "Pictures.png/", "Pictures.png/Empty/"]);
         expect(folders(a)).toEqual(["Pictures.png", "Pictures.png/Empty"]);
         expect(folders(b)).toEqual(["Pictures.png", "Pictures.png/Empty"]);
+    });
+
+    it("a folder first seen while left out here is made here once let in", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("Pictures.png");
+        await syncAll([a]);
+        const b = await make("B", undefined, { settings: { syncImagesAndMedia: false } });
+        await syncAll([a, b]);
+        expect(folders(b)).toEqual([]);
+        b.settings.syncImagesAndMedia = true;
+        await sync(b, true);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Keep.md", "Pictures.png/"]);
+        expect(folders(a)).toEqual(["Pictures.png"]);
+        expect(folders(b)).toEqual(["Pictures.png"]);
+    });
+
+    it("an empty folder renamed in letter case only follows on a case-insensitive disk", async () => {
+        const { make, syncAll, cloud } = await setup();
+        const a = await make("A");
+        const b = await make("B", undefined, { fs: "macos" });
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("Empty");
+        await syncAll([a, b]);
+        // The folders as the disk reports them (spelling as stored)
+        expect((await b.userFolders()).sort()).toEqual(["Empty"]);
+        expect(await a.userRenameFolder("Empty", "empty")).toBe(true);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Keep.md", "empty/"]);
+        expect((await b.userFolders()).sort()).toEqual(["empty"]);
+    });
+
+    it("a folder that left the cloud and could not be removed here is removed later", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("Old");
+        await syncAll([a, b]);
+        expect(folders(b)).toEqual(["Old"]);
+        await a.ops.rmdir("Old", true);
+        await sync(a);
+        // The folder is busy on B once (another program has it open)
+        const ops = b.ops as unknown as { rmdir: (p: string, r: boolean) => Promise<void> };
+        const rmdir = ops.rmdir.bind(ops);
+        let busy = true;
+        ops.rmdir = async (p: string, r: boolean) => {
+            if (busy && p === "Old") {
+                busy = false;
+                throw new Error("EBUSY (test)");
+            }
+            return rmdir(p, r);
+        };
+        await sync(b);
+        expect(busy).toBe(false);
+        expect(folders(b)).toEqual(["Old"]);
+        await sync(b, true);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Keep.md"]);
+        expect(folders(a)).toEqual([]);
+        expect(folders(b)).toEqual([]);
     });
 });

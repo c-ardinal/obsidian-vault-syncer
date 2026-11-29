@@ -2,7 +2,7 @@ import type { SyncContext } from "./context";
 import { CtxState } from "./context-state";
 import { makeLocalFolder, removeLocalFolderIfEmpty, shouldIgnore } from "./file-utils";
 import { pathKey } from "./path-collision";
-import { saveLocalIndex } from "./state";
+import { alignFolderSpelling, saveLocalIndex } from "./state";
 
 /**
  * The folder tree, mirrored between the devices (clouds that keep folders as
@@ -43,6 +43,13 @@ interface FolderState {
      * when they arrive elsewhere.
      */
     displaced: Map<string, string>;
+    /**
+     * Known cloud folders not made here: out of the sync on this device when they
+     * arrived. Not missing here (deleted), made by the scan once in the sync again.
+     * Without it, a folder first seen while left out and then let in was taken for
+     * one deleted here, and the push deleted it on every device.
+     */
+    notMade: Set<string>;
     /**
      * The whole tree is to be listed (the change feed restarted from a new cursor:
      * folder changes before it are not in the feed). Saved, and cleared only once a
@@ -99,7 +106,9 @@ export function restoreCloudFolders(ctx: object, saved: unknown): void {
     if (savedDisplaced && typeof savedDisplaced === "object") {
         for (const [id, path] of Object.entries(savedDisplaced as Record<string, unknown>)) if (typeof path === "string") displaced.set(id, path);
     }
-    state.set(ctx, { known, gone, moves, displaced, listingOwed: (s as { listingOwed?: unknown }).listingOwed === true });
+    const savedNotMade = (s as { notMade?: unknown }).notMade;
+    const notMade = new Set(Array.isArray(savedNotMade) ? savedNotMade.filter((id): id is string => typeof id === "string") : []);
+    state.set(ctx, { known, gone, moves, displaced, notMade, listingOwed: (s as { listingOwed?: unknown }).listingOwed === true });
 }
 
 export function cloudFoldersSnapshot(
@@ -110,6 +119,7 @@ export function cloudFoldersSnapshot(
           gone: Record<string, string>;
           moves: Record<string, string>;
           displaced: Record<string, string>;
+          notMade: string[];
           listingOwed?: true;
       }
     | undefined {
@@ -118,6 +128,7 @@ export function cloudFoldersSnapshot(
     const pending = (ctx as { pendingFolderMoves?: Map<string, string> }).pendingFolderMoves;
     for (const to of [...s.moves.keys()]) if (!pending?.has(to)) s.moves.delete(to);
     return { known: Object.fromEntries(s.known), gone: Object.fromEntries(s.gone), moves: Object.fromEntries(s.moves), displaced: Object.fromEntries(s.displaced),
+        notMade: [...s.notMade],
         ...(s.listingOwed ? { listingOwed: true as const } : {}),
     };
 }
@@ -193,6 +204,10 @@ function localChangePending(ctx: SyncContext, path: string): boolean {
     return false;
 }
 
+function renamedInCaseOnly(ctx: SyncContext, before: string | undefined, path: string): boolean {
+    return !!ctx.caseInsensitiveFs && before !== undefined && before !== path && keyOf(ctx, before) === keyOf(ctx, path);
+}
+
 /** A cloud folder is at `path` (new id, or an id known at another path) */
 async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string): Promise<boolean> {
     if (s.known.get(id) === path) return false;
@@ -209,11 +224,21 @@ async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string
         }
     }
     const places: [string, string][] = [[id, path], ...moved.map(([i, p]): [string, string] => [i, p])];
-    for (const [, p] of places) {
-        if (outOfScope(ctx, p) || localChangePending(ctx, p)) continue;
+    const from = new Map<string, string | undefined>([[id, before], ...moved.map(([i, , o]): [string, string] => [i, o])]);
+    for (const [placeId, p] of places) {
+        if (outOfScope(ctx, p)) {
+            s.notMade.add(placeId);
+            continue;
+        }
+        s.notMade.delete(placeId);
+        if (localChangePending(ctx, p)) continue;
         // Made first, then known: an app killed in between finds a folder it does not
         // know (pushed again, a no-op), never a known one missing (deleted in the cloud)
         if (await makeLocalFolder(ctx, p)) await ctx.log(`[Folders] Made folder from the cloud: ${p}`, "debug");
+        // Renamed in letter case only: on a case-insensitive disk the folder is there
+        // under its old spelling (a folder with notes follows their renames, an
+        // empty one only this)
+        else if (renamedInCaseOnly(ctx, from.get(placeId), p)) await alignFolderSpelling(ctx, p + "/");
     }
     s.changed = true;
     for (const [subId, p] of places) {
@@ -253,7 +278,10 @@ export function forgetFolderInCloud(ctx: SyncContext, id: string): void {
     const path = s?.known.get(id);
     if (!s || path === undefined) return;
     for (const [subId, subPath] of [...s.known]) {
-        if (subId === id || subPath.startsWith(path + "/")) s.known.delete(subId);
+        if (subId === id || subPath.startsWith(path + "/")) {
+            s.known.delete(subId);
+            s.notMade.delete(subId);
+        }
     }
 }
 
@@ -280,6 +308,7 @@ function leave(s: FolderState, id: string): void {
     for (const [subId, subPath] of [...s.known]) {
         if (subId === id || subPath.startsWith(path + "/")) {
             s.known.delete(subId);
+            s.notMade.delete(subId);
             s.gone.set(subPath, "");
         }
     }
@@ -336,10 +365,11 @@ export async function reconcileFolderTree(ctx: SyncContext): Promise<void> {
     if (!mirrorsFolders(ctx)) return;
     if (state.get(ctx) && !state.get(ctx)!.listingOwed) return;
     const listed = await ctx.adapter.listFolders!();
-    const s = state.get(ctx) ?? { known: new Map<string, string>(), gone: new Map<string, string>(), moves: new Map<string, string>(), displaced: new Map<string, string>() };
+    const s = state.get(ctx) ?? { known: new Map<string, string>(), gone: new Map<string, string>(), moves: new Map<string, string>(), displaced: new Map<string, string>(), notMade: new Set<string>() };
     const ids = new Set(listed.map((f) => f.id));
     for (const id of [...s.known.keys()]) if (!ids.has(id)) leave(s, id);
     for (const id of [...s.displaced.keys()]) if (!ids.has(id)) s.displaced.delete(id);
+    for (const id of [...s.notMade]) if (!s.known.has(id)) s.notMade.delete(id);
     // Parents first: a moved parent carries its known subfolders with it
     for (const f of [...listed].sort((a, b) => a.path.split("/").length - b.path.split("/").length)) {
         await arrive(ctx, s, f.id, f.path);
@@ -378,10 +408,35 @@ export async function removeFoldersGoneFromCloud(ctx: SyncContext): Promise<void
             // it for a new folder.
             if (!(await ctx.vault.exists(path))) s.gone.delete(path);
         } catch (e) {
-            s.gone.delete(path);
-            await ctx.log(`[Folders] Could not remove folder ${path}: ${String(e)}`, "debug");
+            // Kept, tried again next pull: forgotten, the scan took the folder for a
+            // new one and pushed it back (a deleted folder revived, a moved one copied)
+            await ctx.log(`[Folders] Could not remove folder ${path}, tried again later: ${String(e)}`, "debug");
         }
     }
+}
+
+/**
+ * Known cloud folders not made here (left out when they arrived) that are in the
+ * sync now (settings changed): made here, as a pull would have made them. One that
+ * cannot be made stays not made, tried again by the next scan.
+ */
+async function makeFoldersLetIn(ctx: SyncContext, s: FolderState): Promise<void> {
+    for (const id of [...s.notMade]) {
+        const p = s.known.get(id);
+        if (p === undefined) {
+            s.notMade.delete(id);
+            continue;
+        }
+        if (outOfScope(ctx, p) || localChangePending(ctx, p)) continue;
+        try {
+            if (await makeLocalFolder(ctx, p)) await ctx.log(`[Folders] Made folder now in the sync: ${p}`, "debug");
+            s.notMade.delete(id);
+            s.changed = true;
+        } catch (e) {
+            await ctx.log(`[Folders] Could not make folder ${p}: ${String(e)}`, "debug");
+        }
+    }
+    await saveIfChanged(ctx, s);
 }
 
 /** Whether a folder found here is gone from the cloud but not taken away yet */
@@ -398,6 +453,7 @@ export function leftTheCloud(ctx: SyncContext, path: string): boolean {
 export async function scanLocalFolders(ctx: SyncContext): Promise<{ added: string[]; missing: string[] }> {
     const s = state.get(ctx);
     if (!s || !mirrorsFolders(ctx)) return { added: [], missing: [] };
+    await makeFoldersLetIn(ctx, s);
     const local = new Map<string, string>();
     const walk = async (dir: string) => {
         const { folders } = await ctx.vault.list(dir);
@@ -410,8 +466,8 @@ export async function scanLocalFolders(ctx: SyncContext): Promise<{ added: strin
     await walk("");
     const known = new Set([...s.known.values()].map((p) => keyOf(ctx, p)));
     const added = [...local.entries()].filter(([k, p]) => !known.has(k) && !leftTheCloud(ctx, p)).map(([, p]) => p);
-    const missing = [...s.known.values()].filter(
-        (p) => !outOfScope(ctx, p) && !local.has(keyOf(ctx, p)) && !localChangePending(ctx, p),
-    );
+    const missing = [...s.known]
+        .filter(([id, p]) => !s.notMade.has(id) && !outOfScope(ctx, p) && !local.has(keyOf(ctx, p)) && !localChangePending(ctx, p))
+        .map(([, p]) => p);
     return { added, missing };
 }
