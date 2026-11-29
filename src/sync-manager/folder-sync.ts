@@ -163,9 +163,13 @@ export function noteLocalFolderMove(ctx: object, oldPath: string, newPath: strin
     // Inside a folder moved here before (not pushed yet): the cloud has it under the
     // old place of that folder. Not found, the push made a new folder here and left
     // the one moved with the parent behind (with the folders inside it).
-    // Followed up the chain (each one's old place inside another moved folder).
+    // Followed up the chain (each one's old place inside another moved folder), the
+    // innermost move first: a folder renamed inside a renamed one is under the
+    // inner one's old name in the outer one's old place.
     let inCloud = oldPath;
-    const pending = [...((ctx as { pendingFolderMoves?: Map<string, string> }).pendingFolderMoves ?? [])];
+    const pending = [...((ctx as { pendingFolderMoves?: Map<string, string> }).pendingFolderMoves ?? [])].sort(
+        (x, y) => y[0].length - x[0].length,
+    );
     for (let step = 0; step <= pending.length; step++) {
         const via = pending.find(([to]) => inCloud.startsWith(to + "/"));
         if (!via) break;

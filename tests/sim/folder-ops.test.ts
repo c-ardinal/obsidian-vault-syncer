@@ -94,6 +94,8 @@
  *   folder only): the empty folders inside come back too
  * - a folder deleted here that the cloud keeps (a note made elsewhere, not pulled
  *   here yet, inside): the folder is here again, also once that note is deleted
+ * - a folder moved out of a folder renamed inside a folder renamed before (none
+ *   pushed yet): its cloud folder is moved, with the folders inside it
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -1272,5 +1274,25 @@ describe("folder and file operations between devices (folders checked too)", () 
         }
         expect(cloud()).toEqual(["Keep.md", "T/"]);
         expect(folders(b)).toEqual(["T"]);
+    });
+
+    it("a folder moved out of a folder renamed inside a renamed folder keeps its cloud folder", async () => {
+        const { make, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.ops.createFolder("P");
+        await a.ops.createFolder("P/Child");
+        await a.ops.createFolder("P/Child/Inner");
+        await a.ops.createFolder("P/Child/Inner/Empty");
+        await syncAll([a, b]);
+        const ad = (a as unknown as { ctx: { adapter: { getFileMetadata(p: string): Promise<{ id: string } | null> } } }).ctx.adapter;
+        const inner = (await ad.getFileMetadata("P/Child/Inner"))!.id;
+        await a.ops.rename("P", "LongDestination");
+        await a.ops.rename("LongDestination/Child", "LongDestination/Renamed");
+        await a.ops.rename("LongDestination/Renamed/Inner", "I");
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["I/", "I/Empty/", "LongDestination/", "LongDestination/Renamed/"]);
+        expect((await ad.getFileMetadata("I"))?.id).toBe(inner);
+        expect(folders(b)).toEqual(["I", "I/Empty", "LongDestination", "LongDestination/Renamed"]);
     });
 });
