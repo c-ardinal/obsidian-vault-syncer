@@ -209,6 +209,9 @@ function waitsForLocalChange(ctx: SyncContext, path: string, before: string | un
     const deletedHere = (p: string) => [...ctx.deletedFolders].some((d) => p === d || p.startsWith(d + "/"));
     if (before !== undefined && deletedHere(before)) return true;
     for (const [to, from] of ctx.pendingFolderMoves) {
+        // A new folder where one was moved away from here: another one, made there
+        // by another device (the moved one is known). Waiting, it was never made.
+        if (from === path && before === undefined) continue;
         if (to === path || from === path || from.startsWith(path + "/") || path.startsWith(from + "/")) return true;
     }
     for (const d of ctx.deletedFolders) if (d.startsWith(path + "/")) return true;
@@ -227,8 +230,12 @@ function renamedInCaseOnly(ctx: SyncContext, before: string | undefined, path: s
     return !!ctx.caseInsensitiveFs && before !== undefined && before !== path && keyOf(ctx, before) === keyOf(ctx, path);
 }
 
-/** A cloud folder is at `path` (new id, or an id known at another path) */
-async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string): Promise<boolean> {
+/**
+ * A cloud folder is at `path` (new id, or an id known at another path). `ours`: put
+ * there by this device's push, from the folder here: one missing here now was
+ * deleted since (its event still on its way), and is not made again.
+ */
+async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string, ours = false): Promise<boolean> {
     if (s.known.get(id) === path) return false;
     const wasDisplaced = !s.known.has(id) && s.displaced.has(id);
     const before = s.known.get(id) ?? s.displaced.get(id);
@@ -256,7 +263,7 @@ async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string
             continue;
         }
         s.notMade.delete(placeId);
-        if (waitsForLocalChange(ctx, p, from.get(placeId))) continue;
+        if (ours || waitsForLocalChange(ctx, p, from.get(placeId))) continue;
         // Made first, then known: an app killed in between finds a folder it does not
         // know (pushed again, a no-op), never a known one missing (deleted in the cloud)
         if (await makeLocalFolder(ctx, p)) await ctx.log(`[Folders] Made folder from the cloud: ${p}`, "debug");
@@ -327,7 +334,7 @@ export async function noteFoldersInCloud(ctx: SyncContext, ids: Record<string, s
     if (!s || !ids) return;
     const byDepth = Object.entries(ids).sort((a, b) => a[0].split("/").length - b[0].split("/").length);
     for (const [path, id] of byDepth) {
-        if (path) await arrive(ctx, s, id, path);
+        if (path) await arrive(ctx, s, id, path, true);
     }
     await saveIfChanged(ctx, s);
 }

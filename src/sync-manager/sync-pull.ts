@@ -777,7 +777,16 @@ export async function smartPull(ctx: SyncContext): Promise<boolean> {
         await removeFoldersGoneFromCloud(ctx);
         await makeFoldersNotMade(ctx);
         const inCloud = knownCloudFolders(ctx);
-        await removeVacatedFolders(ctx, inCloud && ((f) => inCloud.has(ctx.caseInsensitiveFs ? pathKey(f) : f)));
+        // Kept as well: a folder made or moved here and not pushed yet (emptied by
+        // this pull, the user's folder went with the cloud's notes, and a pending
+        // move of a cloud folder there was lost: the old one stayed in the cloud)
+        await removeVacatedFolders(
+            ctx,
+            (f) =>
+                !!inCloud?.has(ctx.caseInsensitiveFs ? pathKey(f) : f) ||
+                ctx.pendingFolderMoves.has(f) ||
+                ctx.dirtyPaths.has(f),
+        );
     }
 }
 

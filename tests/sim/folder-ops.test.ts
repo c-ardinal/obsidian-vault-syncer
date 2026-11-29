@@ -37,6 +37,15 @@
  *   still deleted: they were elsewhere in the cloud, not in the folder removed)
  * - a new note uploaded into a folder right before another device removes that
  *   folder (after its last check): kept on its device and sent again, not lost
+ * - an empty folder deleted here while its creation is being pushed (its delete
+ *   event still on its way) is not made again from the cloud, and goes everywhere
+ * - a folder renamed here (not pushed yet) whose last note another device deleted
+ *   meanwhile keeps its new name: not removed as emptied by the pull, the rename
+ *   reaches the cloud
+ * - a folder another device made where this one moved a folder away (not pushed
+ *   yet) is made here too
+ * - a folder deleted here right after its notes were moved out of it (the move
+ *   failed once) goes from the cloud once they left it, the notes stay
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -490,5 +499,100 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["F/", "F/new.md", "Keep.md"]);
         expect(await c.read("F/new.md")).toBe("new on C");
         expect(await a.read("F/new.md")).toBe("new on C");
+    });
+
+    it("an empty folder deleted while its creation is pushed is not made again", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await syncAll([a, b]);
+        await a.ops.createFolder("Brief");
+        const adapter = (a as unknown as { ctx: { adapter: { ensureFoldersExist(p: string[]): Promise<unknown> } } }).ctx.adapter;
+        const real = adapter.ensureFoldersExist.bind(adapter);
+        adapter.ensureFoldersExist = async (paths: string[]) => {
+            const ids = await real(paths);
+            // Deleted by the user right after the folder reached the cloud (its event
+            // still on its way: here the full scan finds it missing)
+            if (paths.includes("Brief")) await a.vaultAdapter.remove("Brief");
+            return ids;
+        };
+        await sync(a);
+        adapter.ensureFoldersExist = real;
+        expect(folders(a)).toEqual([]);
+        await sync(a, true);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Keep.md"]);
+        expect(folders(a)).toEqual([]);
+        expect(folders(b)).toEqual([]);
+    });
+
+    it("a folder renamed here keeps its name when another device deleted its last note", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.userCreate("Box/n.md", "n");
+        await syncAll([a, b]);
+        await a.ops.rename("Box", "Crate");
+        await b.userDelete("Box/n.md");
+        await sync(b);
+        await sync(a);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Crate/", "Keep.md"]);
+        expect(folders(a)).toEqual(["Crate"]);
+        expect(folders(b)).toEqual(["Crate"]);
+    });
+
+    it("a folder made by another device where this one moved a folder away is made here", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("Box");
+        await syncAll([a, b]);
+        // B moves Box away, then makes a new Box (pushed); A moves Box away too
+        await b.ops.rename("Box", "Crate");
+        await b.ops.createFolder("Box");
+        await sync(b);
+        await a.ops.rename("Box", "Crate");
+        await sync(a);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Box/", "Crate/", "Keep.md"]);
+        expect(folders(a)).toEqual(["Box", "Crate"]);
+        expect(folders(b)).toEqual(["Box", "Crate"]);
+    });
+
+    it("a folder deleted right after its notes were moved out goes from the cloud", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.userCreate("Box/n.md", "n");
+        await syncAll([a, b]);
+        await a.ops.rename("Box/n.md", "n.md");
+        await a.ops.rmdir("Box", true);
+        // The move fails once (network): the folder still holds the note at its check
+        const adapter = (a as unknown as { ctx: { adapter: { moveFile(...x: unknown[]): Promise<unknown> } } }).ctx.adapter;
+        const real = adapter.moveFile.bind(adapter);
+        let failed = false;
+        adapter.moveFile = async (...x: unknown[]) => {
+            if (!failed) {
+                failed = true;
+                throw new Error("simulated network error");
+            }
+            return real(...x);
+        };
+        // Without a full scan (no later finding of the folder missing here)
+        await sync(a);
+        adapter.moveFile = real;
+        expect(failed).toBe(true);
+        await sync(a);
+        await sync(a);
+        expect(cloud()).toEqual(["Keep.md", "n.md"]);
+        await syncAll([a, b]);
+        expect(folders(a)).toEqual([]);
+        expect(folders(b)).toEqual([]);
+        expect(await b.read("n.md")).toBe("n");
     });
 });

@@ -582,15 +582,35 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
     /** Paths each note was moved to (fid -> paths), for movedPastSomeScope on later scope changes */
     const movedTo = new Map<string, Set<string>>();
     /** Folders users made (directly or by putting a note there) and took away, in order */
-    const folderEvents: { at: number; dev: string; kind: "add" | "remove"; path: string; inCloud?: number }[] = [];
+    const folderEvents: {
+        at: number;
+        dev: string;
+        kind: "add" | "remove";
+        path: string;
+        inCloud?: number;
+        /** add: the cloud folder at the path then, which is not the one made (see folderAdded) */
+        cloudId?: string;
+    }[] = [];
+    const cloudFolderId = (path: string) => cloud.driveServer?.vaultItems().get(path + "/")?.id;
     const ancestorsOf = (p: string) => {
         const parts = p.split("/");
         return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
     };
     const folderAdded = (dev: string, paths: string[]) => {
-        for (const path of paths) folderEvents.push({ at: Date.now(), dev, kind: "add", path });
+        for (const path of paths) {
+            // Made again where this device moved or deleted a folder, before a sync of
+            // it pushed that: the cloud folder at the path is not the one made (that
+            // push moves it away, the one made comes there after)
+            const id = cloudFolderId(path);
+            const syncedSince = (t: number) => devices.get(dev)?.completedSyncs.some((x) => x.start >= t) ?? false;
+            const unpushed =
+                id !== undefined &&
+                folderEvents.some((e) => e.kind === "remove" && e.dev === dev && e.path === path && !syncedSince(e.at));
+            folderEvents.push({ at: Date.now(), dev, kind: "add", path, ...(unpushed ? { cloudId: id } : {}) });
+        }
     };
-    const folderRemoved = (dev: string, path: string) => folderEvents.push({ at: Date.now(), dev, kind: "remove", path });
+    const folderRemoved = (dev: string, path: string) =>
+        folderEvents.push({ at: Date.now(), dev, kind: "remove", path });
     // When each folder made by a user was first in the cloud (pushed, or there already)
     if (cfg.driveServer) {
         const logCall = cloud.onCall;
@@ -599,7 +619,9 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
             if (c.outcome !== "ok" || !MUTATING_METHODS.has(c.method)) return;
             const items = cloud.driveServer!.vaultItems();
             for (const e of folderEvents) {
-                if (e.kind === "add" && e.inCloud === undefined && items.has(e.path + "/")) e.inCloud = Date.now();
+                if (e.kind !== "add" || e.inCloud !== undefined) continue;
+                const id = items.get(e.path + "/")?.id;
+                if (id !== undefined && id !== e.cloudId) e.inCloud = Date.now();
             }
         };
     }

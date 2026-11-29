@@ -149,7 +149,7 @@ async function removesOnlyDeletedNotes(
     folderId: string,
     /** Gets the ids of what the cloud folder holds, as listed */
     listed?: (ids: Set<string>) => void,
-): Promise<boolean | "unknown"> {
+): Promise<boolean | "unknown" | "later"> {
     let inside: CloudFile[];
     try {
         inside = await ctx.adapter.listFiles(folderId);
@@ -160,10 +160,19 @@ async function removesOnlyDeletedNotes(
     listed?.(new Set(inside.map((f) => f.id)));
     const prefix = folderPath + "/";
     const deletedHere = new Set<string>();
+    /** Notes moved out of the folder here, their moves not pushed yet (they leave it in this push) */
+    const movedOut = new Set<string>();
     for (const [p, e] of Object.entries(ctx.index)) {
-        if (p.startsWith(prefix) && e.fileId && !(await ctx.vault.exists(p))) deletedHere.add(e.fileId);
+        if (!e.fileId) continue;
+        if (p.startsWith(prefix)) {
+            if (!(await ctx.vault.exists(p))) deletedHere.add(e.fileId);
+        } else if (ctx.dirtyPaths.has(p)) movedOut.add(e.fileId);
     }
-    return inside.every((f) => f.kind === "folder" || deletedHere.has(f.id));
+    const files = inside.filter((f) => f.kind !== "folder" && !deletedHere.has(f.id));
+    if (files.length === 0) return true;
+    // Only notes still to be moved out: removed with the folder now, they were lost.
+    // The folder goes with the next push, once they left it.
+    return files.every((f) => movedOut.has(f.id)) ? "later" : false;
 }
 
 /** Delete folders from remote (deepest first). Folders the guard held are left for a later sync. */
@@ -216,6 +225,10 @@ async function executeFolderDeletions(
                 const listed = (ids: Set<string>) => (inside = ids);
                 const removable = meta.kind === "folder" ? await removesOnlyDeletedNotes(ctx, folderPath, meta.id, listed) : true;
                 if (removable === "unknown") continue;
+                if (removable === "later") {
+                    await ctx.log(`[Smart Push] Folder ${folderPath} still holds notes moved out of it here: deleted next sync`, "debug");
+                    continue;
+                }
                 if (!removable) {
                     await decline();
                     continue;
