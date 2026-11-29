@@ -58,6 +58,8 @@
  *   yet): made here at its place in the renamed folder
  * - a note whose pull failed here, in a folder this device renamed since (and
  *   pushed): pulled into the renamed folder, the old one not made again
+ * - a note edited elsewhere, its folder renamed here during the download of that
+ *   edit: the edit is pulled into the renamed folder later
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -753,5 +755,49 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(folders(c)).toEqual(["notes", "notes/moved"]);
         expect(folders(a)).toEqual(["notes", "notes/moved"]);
         expect(Object.keys(c.userFiles()).sort()).toEqual(["notes/moved/Keep.md", "notes/moved/New.md"]);
+    });
+
+    it("an edit downloaded while its folder is renamed here is pulled later", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await b.userCreate("notes/sub/X.md", "one");
+        await syncAll([b, a]);
+        const ad = (a as unknown as { ctx: { adapter: { getFileMetadata(p: string): Promise<{ id: string } | null>; uploadFile(...x: unknown[]): Promise<unknown>; downloadFile(id: string, ...x: unknown[]): Promise<ArrayBuffer> } } }).ctx.adapter;
+        const xId = (await ad.getFileMetadata("notes/sub/X.md"))!.id;
+        const upload = ad.uploadFile.bind(ad);
+        const download = ad.downloadFile.bind(ad);
+        // B's edit lands during A's push: A's index upload carries B's entry of it,
+        // the confirmation pull downloads it, and A renames the folder meanwhile
+        let edited = false;
+        let renamed = false;
+        ad.uploadFile = async (...x: unknown[]) => {
+            if (!edited && x[0] === "Other.md") {
+                edited = true;
+                await b.userEdit("notes/sub/X.md", "two");
+                await sync(b);
+            }
+            return upload(...x);
+        };
+        ad.downloadFile = async (id: string, ...x: unknown[]) => {
+            const got = await download(id, ...x);
+            if (id === xId && !renamed) {
+                renamed = true;
+                await a.ops.rename("notes/sub", "notes/moved");
+                await new Promise((r) => setTimeout(r, 0));
+            }
+            return got;
+        };
+        await a.userCreate("Other.md", "other");
+        await sync(a);
+        ad.uploadFile = upload;
+        ad.downloadFile = download;
+        expect(edited && renamed).toBe(true);
+        await syncAll([a, b]);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Other.md", "notes/", "notes/moved/", "notes/moved/X.md"]);
+        expect(folders(a)).toEqual(["notes", "notes/moved"]);
+        expect(a.userFiles()["notes/moved/X.md"]).toBe(b.userFiles()["notes/moved/X.md"]);
+        expect(a.userFiles()["notes/moved/X.md"]).toContain("two");
     });
 });

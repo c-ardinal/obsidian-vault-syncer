@@ -482,7 +482,9 @@ export async function buildRemoteIndexPayload(ctx: SyncHelpersCtx): Promise<Arra
                         : await ctx.adapter.fileExistsById(entry.fileId).catch(() => true);
                     if (!exists) {
                         delete carried[path];
-                        pendingPulls.get(ctx)?.delete(entry.fileId); // nothing left to pull
+                        // Nothing left to pull once gone. Moved here, the cloud version is
+                        // still owed (pulled under the new name once the move is pushed).
+                        if (!movedByUs) pendingPulls.get(ctx)?.delete(entry.fileId);
                         continue;
                     }
                 }
