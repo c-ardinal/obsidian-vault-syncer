@@ -211,13 +211,17 @@ function renamedInCaseOnly(ctx: SyncContext, before: string | undefined, path: s
 /** A cloud folder is at `path` (new id, or an id known at another path) */
 async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string): Promise<boolean> {
     if (s.known.get(id) === path) return false;
+    const wasDisplaced = !s.known.has(id) && s.displaced.has(id);
     const before = s.known.get(id) ?? s.displaced.get(id);
     s.displaced.delete(id);
     /** [id, new path, old path] of the known folders inside, moved with it */
     const moved: [string, string, string][] = [];
     if (before) {
-        // Folders known under the old place moved with it (Drive reports the top one only)
-        for (const [subId, subPath] of s.known) {
+        // Folders known under the old place moved with it (Drive reports the top one
+        // only). A folder pushed out of its place took its own subfolders along
+        // (displaced with it): the folders under that place now belong to the one
+        // that took it (two folders swapped through a temporary name).
+        for (const [subId, subPath] of wasDisplaced ? s.displaced : s.known) {
             if (subId !== id && subPath.startsWith(before + "/")) {
                 moved.push([subId, path + subPath.slice(before.length), subPath]);
             }
@@ -241,16 +245,23 @@ async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string
         else if (renamedInCaseOnly(ctx, from.get(placeId), p)) await alignFolderSpelling(ctx, p + "/");
     }
     s.changed = true;
+    const placeIds = new Set(places.map(([i]) => i));
     for (const [subId, p] of places) {
         // One cloud folder per path: another one known there was deleted in the
         // cloud, or moved away (not pulled yet). Kept, a move here took it and made
-        // a new folder. Followed from here should it arrive elsewhere.
+        // a new folder. Followed from here should it arrive elsewhere, with the
+        // folders known inside it (not those moved here with this one).
         for (const [other, at] of [...s.known]) {
             if (other !== subId && keyOf(ctx, at) === keyOf(ctx, p)) {
-                s.known.delete(other);
-                s.displaced.set(other, at);
+                for (const [inner, innerPath] of [...s.known]) {
+                    if (inner === other || (!placeIds.has(inner) && innerPath.startsWith(at + "/"))) {
+                        s.known.delete(inner);
+                        s.displaced.set(inner, innerPath);
+                    }
+                }
             }
         }
+        s.displaced.delete(subId);
         s.known.set(subId, p);
         s.gone.delete(p);
     }
@@ -302,7 +313,18 @@ export async function noteFoldersInCloud(ctx: SyncContext, ids: Record<string, s
 
 /** A known cloud folder (and the known folders inside it) left the cloud */
 function leave(s: FolderState, id: string): void {
-    s.displaced.delete(id);
+    // Pushed out of its place and now gone (deleted in the cloud): its place and the
+    // folders that were inside it are taken away here (a folder known there now keeps its place)
+    const shifted = s.displaced.get(id);
+    if (shifted !== undefined) {
+        for (const [inner, innerPath] of [...s.displaced]) {
+            if (inner === id || innerPath.startsWith(shifted + "/")) {
+                s.displaced.delete(inner);
+                s.notMade.delete(inner);
+                s.gone.set(innerPath, "");
+            }
+        }
+    }
     const path = s.known.get(id);
     if (path === undefined) return;
     for (const [subId, subPath] of [...s.known]) {
@@ -368,7 +390,7 @@ export async function reconcileFolderTree(ctx: SyncContext): Promise<void> {
     const s = state.get(ctx) ?? { known: new Map<string, string>(), gone: new Map<string, string>(), moves: new Map<string, string>(), displaced: new Map<string, string>(), notMade: new Set<string>() };
     const ids = new Set(listed.map((f) => f.id));
     for (const id of [...s.known.keys()]) if (!ids.has(id)) leave(s, id);
-    for (const id of [...s.displaced.keys()]) if (!ids.has(id)) s.displaced.delete(id);
+    for (const id of [...s.displaced.keys()]) if (!ids.has(id)) leave(s, id);
     for (const id of [...s.notMade]) if (!s.known.has(id)) s.notMade.delete(id);
     // Parents first: a moved parent carries its known subfolders with it
     for (const f of [...listed].sort((a, b) => a.path.split("/").length - b.path.split("/").length)) {
@@ -470,6 +492,8 @@ export async function scanLocalFolders(ctx: SyncContext): Promise<{ added: strin
     };
     await walk("");
     const known = new Set([...s.known.values()].map((p) => keyOf(ctx, p)));
+    // Folders pushed out of their place (moved away, not pulled yet) are not new here either
+    for (const p of s.displaced.values()) known.add(keyOf(ctx, p));
     const added = [...local.entries()].filter(([k, p]) => !known.has(k) && !leftTheCloud(ctx, p)).map(([, p]) => p);
     const missing = [...s.known]
         .filter(([id, p]) => !s.notMade.has(id) && !outOfScope(ctx, p) && !local.has(keyOf(ctx, p)) && !localChangePending(ctx, p))

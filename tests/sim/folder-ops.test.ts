@@ -23,6 +23,8 @@
  *   later, not pushed back
  * - a folder made here while the app was closed, inside one another device
  *   deleted meanwhile, is kept and pushed (with its parent), not removed with it
+ * - two folders swapped through a temporary name: each keeps its own subfolders
+ *   on the other device
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -323,5 +325,29 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(folders(b)).toEqual(["Box", "Box/New"]);
         expect(cloud()).toEqual(["Box/", "Box/New/", "Keep.md"]);
         expect(folders(a)).toEqual(["Box", "Box/New"]);
+    });
+
+    it("two folders swapped through a temporary name keep their own subfolders", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("A");
+        await a.ops.createFolder("A/InsideA");
+        await a.ops.createFolder("B");
+        await a.ops.createFolder("B/InsideB");
+        await syncAll([a, b]);
+        expect(folders(b)).toEqual(["A", "A/InsideA", "B", "B/InsideB"]);
+        expect(await a.userRenameFolder("A", "T")).toBe(true);
+        await sync(a);
+        expect(await a.userRenameFolder("B", "A")).toBe(true);
+        await sync(a);
+        expect(await a.userRenameFolder("T", "B")).toBe(true);
+        await sync(a);
+        expect(cloud()).toEqual(["A/", "A/InsideB/", "B/", "B/InsideA/", "Keep.md"]);
+        await syncAll([b, a]);
+        expect(cloud()).toEqual(["A/", "A/InsideB/", "B/", "B/InsideA/", "Keep.md"]);
+        expect(folders(b)).toEqual(["A", "A/InsideB", "B", "B/InsideA"]);
+        expect(folders(a)).toEqual(["A", "A/InsideB", "B", "B/InsideA"]);
     });
 });
