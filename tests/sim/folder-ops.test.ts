@@ -60,6 +60,11 @@
  *   pushed): pulled into the renamed folder, the old one not made again
  * - a note edited elsewhere, its folder renamed here during the download of that
  *   edit: the edit is pulled into the renamed folder later
+ * - a new folder renamed and back before its first push: still pushed
+ * - a folder moved out of a folder renamed before (neither pushed yet): the cloud
+ *   folder is moved, with the folders inside it
+ * - a folder moved out of a folder then deleted, the move failing once: the
+ *   folder is not removed with the deleted one, and moved next sync
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -799,5 +804,76 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(folders(a)).toEqual(["notes", "notes/moved"]);
         expect(a.userFiles()["notes/moved/X.md"]).toBe(b.userFiles()["notes/moved/X.md"]);
         expect(a.userFiles()["notes/moved/X.md"]).toContain("two");
+    });
+
+    it("a new folder renamed and back before its first push is still pushed", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await syncAll([a, b]);
+        await a.ops.createFolder("Empty");
+        await a.ops.rename("Empty", "Temporary");
+        await a.ops.rename("Temporary", "Empty");
+        await sync(a);
+        expect(cloud()).toEqual(["Empty/", "Keep.md"]);
+        await syncAll([a, b]);
+        expect(folders(b)).toEqual(["Empty"]);
+    });
+
+    it("a folder moved out of a folder renamed before is moved with its folders", async () => {
+        const { make, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.ops.createFolder("P");
+        await a.ops.createFolder("P/Child");
+        await a.ops.createFolder("P/Child/Empty");
+        await syncAll([a, b]);
+        const ad = (a as unknown as { ctx: { adapter: { getFileMetadata(p: string): Promise<{ id: string } | null> } } }).ctx.adapter;
+        const child = (await ad.getFileMetadata("P/Child"))!.id;
+        const empty = (await ad.getFileMetadata("P/Child/Empty"))!.id;
+        await a.ops.rename("P", "LongDestination");
+        await a.ops.rename("LongDestination/Child", "C");
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["C/", "C/Empty/", "LongDestination/"]);
+        // The same cloud folders, moved (not made anew and the old ones deleted)
+        expect((await ad.getFileMetadata("C"))?.id).toBe(child);
+        expect((await ad.getFileMetadata("C/Empty"))?.id).toBe(empty);
+        expect(folders(a)).toEqual(["C", "C/Empty", "LongDestination"]);
+        expect(folders(b)).toEqual(["C", "C/Empty", "LongDestination"]);
+    });
+
+    it("a folder whose move out failed is not removed with the folder deleted after", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.ops.createFolder("P");
+        await a.ops.createFolder("P/Child");
+        await a.ops.createFolder("P/Child/Empty");
+        await syncAll([a, b]);
+        const ad = (a as unknown as { ctx: { adapter: { getFileMetadata(p: string): Promise<{ id: string } | null>; moveFile(...x: unknown[]): Promise<unknown> } } }).ctx.adapter;
+        const child = (await ad.getFileMetadata("P/Child"))!.id;
+        const empty = (await ad.getFileMetadata("P/Child/Empty"))!.id;
+        await a.ops.rename("P/Child", "C");
+        await a.ops.rmdir("P", true);
+        const move = ad.moveFile.bind(ad);
+        let failed = false;
+        ad.moveFile = async (...x: unknown[]) => {
+            if (!failed && x[0] === child) {
+                failed = true;
+                throw new Error("move failed");
+            }
+            return move(...x);
+        };
+        await sync(a);
+        ad.moveFile = move;
+        expect(failed).toBe(true);
+        await syncAll([a, b]);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["C/", "C/Empty/"]);
+        expect((await ad.getFileMetadata("C"))?.id).toBe(child);
+        expect((await ad.getFileMetadata("C/Empty"))?.id).toBe(empty);
+        expect(folders(a)).toEqual(["C", "C/Empty"]);
+        expect(folders(b)).toEqual(["C", "C/Empty"]);
     });
 });

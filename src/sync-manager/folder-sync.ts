@@ -145,7 +145,15 @@ export function noteLocalFolderMove(ctx: object, oldPath: string, newPath: strin
     // A place the cloud folder just left (made at its new place by a pull, the old
     // one not taken away yet): the same folder, moved again here. Made new at the
     // new place it was a copy of the folder moved by the other device.
-    const id = carried ?? [...s.known].find(([, p]) => p === oldPath)?.[0] ?? (s.gone.get(oldPath) || undefined);
+    // Inside a folder moved here before (not pushed yet): the cloud has it under the
+    // old place of that folder. Not found, the push made a new folder here and left
+    // the one moved with the parent behind (with the folders inside it).
+    let inCloud = oldPath;
+    const pending = (ctx as { pendingFolderMoves?: Map<string, string> }).pendingFolderMoves;
+    for (const [to, from] of pending ?? []) {
+        if (oldPath.startsWith(to + "/")) inCloud = from + oldPath.slice(to.length);
+    }
+    const id = carried ?? [...s.known].find(([, p]) => p === inCloud)?.[0] ?? (s.gone.get(oldPath) || undefined);
     if (id) s.moves.set(newPath, id);
     // Folders moved earlier into the moved folder move along
     for (const [to, sub] of [...s.moves]) {
@@ -190,6 +198,14 @@ export function forgetCloudFolders(ctx: object): void {
 
 function keyOf(ctx: SyncContext, path: string): string {
     return ctx.caseInsensitiveFs ? pathKey(path) : path;
+}
+
+/** Whether a cloud folder is known at this path (false too when no tree is known) */
+export function knowsCloudFolderPath(ctx: object, path: string): boolean {
+    const s = state.get(ctx);
+    if (!s) return false;
+    const key = (p: string) => ((ctx as { caseInsensitiveFs?: boolean }).caseInsensitiveFs ? pathKey(p) : p);
+    return [...s.known.values()].some((p) => key(p) === key(path));
 }
 
 /** Paths of the cloud folders this device knows (undefined: not listed yet) */

@@ -1,4 +1,4 @@
-import { cloudFoldersSnapshot, forgetCloudFolders, noteLocalFolderMove, restoreCloudFolders } from "./folder-sync";
+import { cloudFoldersSnapshot, forgetCloudFolders, knowsCloudFolderPath, noteLocalFolderMove, restoreCloudFolders } from "./folder-sync";
 import { appliedScopeOf, restoreAppliedScope } from "./sync-scope";
 import {
     knownVaultRootOf,
@@ -1364,8 +1364,11 @@ export function markFolderRenamed(
     // after the rename, it made the folder again at the old place)
     if (!ctx.index[oldFolderPath]) ctx.dirtyPaths.delete(oldFolderPath);
     if (wholeFolder && cloudSource === newFolderPath) {
-        // Moved back to where the cloud has it: nothing to move
-        ctx.dirtyPaths.delete(newFolderPath);
+        // Moved back to where the cloud has it: nothing to move. Never in the cloud
+        // (made here, renamed and back before its push): still to make there. The
+        // mark dropped, only a full scan found the folder again.
+        if (knowsCloudFolderPath(ctx, newFolderPath)) ctx.dirtyPaths.delete(newFolderPath);
+        else ctx.dirtyPaths.set(newFolderPath, Date.now());
     } else if (wholeFolder) {
         ctx.pendingFolderMoves.set(newFolderPath, cloudSource);
         ctx.dirtyPaths.set(newFolderPath, Date.now()); // Ensure the folder itself is processed

@@ -177,6 +177,17 @@ async function removesOnlyDeletedNotes(
         (f) => f.kind === "folder" && knowsCloudFolderAt(ctx, f.id, `${folderPath}/${f.path}`) === false,
     );
     if (foreignFolder) return false;
+    // A folder inside still to be moved out (its move failed, tried again next sync):
+    // removed with it now, it was lost with the folders inside it. Like a note moved
+    // out, the folder goes with the next push, once that one left it.
+    const movingOut = new Set<string>();
+    for (const [to, from] of ctx.pendingFolderMoves) {
+        if (to.startsWith(prefix)) continue;
+        const id = movedFolderId(ctx, to);
+        if (id) movingOut.add(id);
+        else if (from.startsWith(prefix)) movingOut.add(`path:${from.slice(prefix.length)}`);
+    }
+    if (inside.some((f) => f.kind === "folder" && (movingOut.has(f.id) || movingOut.has(`path:${f.path}`)))) return "later";
     const files = inside.filter((f) => f.kind !== "folder" && !deletedHere.has(f.id));
     if (files.length === 0) return true;
     // Only notes still to be moved out: removed with the folder now, they were lost.
