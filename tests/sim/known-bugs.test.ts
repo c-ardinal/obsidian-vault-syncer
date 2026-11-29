@@ -1168,6 +1168,20 @@ const FIXED_REGRESSIONS: Case[] = [
         config: { seed: 3075, ...FOLDERS, driveServer: true },
         expect: [],
     },
+    {
+        title: "instant events: a merge on top of our merge not pushed yet still names the version it was made from",
+        symptom:
+            "Merged twice before the push, the result named our unpushed merge as its origin; a device repairing our replaced version saved a conflict copy",
+        config: { seed: 3219, maxEventDelayMs: 0, network: NET },
+        expect: [],
+    },
+    {
+        title: "folders: a cloud rename of a note whose folder was just moved here waits for the move event",
+        symptom:
+            "A folder was moved here while another device renamed a note in it: the pull dropped the note's entry, and the moved note went up as a second copy",
+        config: { seed: 3182, ...FOLDERS },
+        expect: [],
+    },
 ];
 
 function configOf(c: Case, name: string): SimConfig {

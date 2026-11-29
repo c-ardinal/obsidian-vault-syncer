@@ -1108,7 +1108,7 @@ async function noteUnstorableName(ctx: SyncContext, path: string): Promise<void>
     await ctx.notify("noticeNameNotSupported", path);
 }
 
-async function waitForVanishEvent(ctx: SyncContext, path: string): Promise<boolean> {
+export async function waitForVanishEvent(ctx: SyncContext, path: string): Promise<boolean> {
     const entry = ctx.localIndex[path];
     // A pull queued earlier (never written here yet) is not a vanished file
     if (!entry || entry.pendingTransfer || hasDeleteIntent(ctx, path) || (await ctx.vault.exists(path))) {
@@ -1568,7 +1568,8 @@ async function pullFileUnchecked(
                         // Our lost upload, not the older entry: a device whose upload replaced
                         // it repaired it again on top of our merge (a conflict copy of the lines
                         // we had edited since).
-                        let builtOn = localBase.hash;
+                        // A merge not pushed yet is no cloud version: what it was made from is.
+                        let builtOn = localBase.lastAction === "merge" && localBase.mergedFrom ? localBase.mergedFrom : localBase.hash;
                         const attempted = await attemptedUploadInHistory(ctx, item.path, fileId);
 
                         // The remote version was built directly on the version we pushed

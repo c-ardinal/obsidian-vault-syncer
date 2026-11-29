@@ -34,7 +34,7 @@ import {
     clearDeleteIntent,
     markDeleted,
 } from "./state";
-import { noteKeptCopy, pullFileSafely, takePullLockSkip, yieldNameToIncoming } from "./merge";
+import { noteKeptCopy, pullFileSafely, takePullLockSkip, waitForVanishEvent, yieldNameToIncoming } from "./merge";
 import { TransferPriority } from "./transfer-types";
 import { formatSize } from "../utils/format";
 import { basename, dirname } from "../utils/path";
@@ -2051,6 +2051,12 @@ async function processChangePage(
                                     "noticeFileRenamed",
                                     `${basename(oldPath)} -> ${basename(newPath)}`,
                                 );
+                            } else if (await waitForVanishEvent(ctx, oldPath)) {
+                                // Moved or renamed here a moment ago (its folder too), the event
+                                // still on its way: dropping the entry now made the event find no
+                                // synced file, and the moved note went up as a second copy.
+                                failed.push(cloudFile);
+                                continue;
                             } else {
                                 await ctx.log(
                                     `[Changes API] Remote Rename: Source ${oldPath} missing locally. Skipping rename.`,
