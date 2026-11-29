@@ -292,6 +292,10 @@ async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string
         // as they were here (one not made here stays so)
         if (ours) {
             if (placeId === id) s.notMade.delete(placeId);
+            // Not in the folder here (it was elsewhere here: another device moved the
+            // same folder, and a pull put this one at that move's place): made once
+            // the pull is done. Taken as here, it was lost here.
+            else if (!(await ctx.vault.exists(p))) s.notMade.add(placeId);
             continue;
         }
         // Waiting: not made here yet. Made once the change is pushed (at its place

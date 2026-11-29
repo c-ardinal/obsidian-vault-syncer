@@ -82,6 +82,23 @@ async function folderToMove(ctx: SyncContext, oldPath: string, newPath: string):
     return meta?.kind === "folder" ? meta : null;
 }
 
+/**
+ * A folder moved here onto one the cloud has there already (made or moved there by
+ * another device): its notes move one by one into that one. The folder they leave
+ * goes with the next push, as a folder deleted here (the guard waits for the notes
+ * to leave it, and keeps it for what another device put there). Left as it was, it
+ * stayed in the cloud, empty, and came back on every other device.
+ */
+async function leaveMergedFolder(ctx: SyncContext, oldPath: string, newPath: string): Promise<void> {
+    const id = movedFolderId(ctx, newPath);
+    if (!id || !knowsCloudFolderAt(ctx, id, oldPath) || (await ctx.vault.exists(oldPath))) return;
+    const at = await ctx.adapter.getFileMetadataById(id, oldPath);
+    if (at?.kind !== "folder" || at.path !== oldPath) return;
+    ctx.deletedFolders.add(oldPath);
+    ctx.dirtyPaths.set(oldPath, Date.now());
+    await ctx.log(`[Smart Push] Folder ${oldPath} moved onto ${newPath} already in the cloud: its notes move one by one, the folder goes next sync`, "info");
+}
+
 /** Walk directory tree of missing files to infer deleted folders */
 async function inferDeletedFolders(ctx: SyncContext): Promise<void> {
     if (ctx.dirtyPaths.size === 0) return;
@@ -853,6 +870,7 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                                     ctx.dirtyPaths.delete(path);
                                     return;
                                 }
+                                await leaveMergedFolder(ctx, oldPath, path);
                             } catch (e) {
                                 // Tried again next sync, with the notes inside: made new here
                                 // instead, the folder stayed at its old place in the cloud (a
@@ -1594,7 +1612,10 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                                                 .catch(() => null);
                                             if (latest && contentFingerprint(latest) !== contentFingerprint(mergedContent)) {
                                                 ctx.dirtyPaths.set(file.path, Date.now());
-                                            } else {
+                                            } else if (latest && ctx.dirtyPaths.get(file.path) === file.dirtyAt) {
+                                                // Unmarked only when not marked again since (as the plain
+                                                // push): deleted meanwhile, the deletion is pushed next.
+                                                // Unmarked, it was lost and the note came back.
                                                 ctx.dirtyPaths.delete(file.path);
                                             }
                                             ctx.logger.markActionTaken();

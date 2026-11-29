@@ -67,6 +67,12 @@
  *   folder is not removed with the deleted one, and moved next sync
  * - a note deleted elsewhere, its folder renamed here while the pull runs: the
  *   note is deleted at its new place
+ * - one folder moved on two devices to different places: the later move wins, the
+ *   folders inside it follow on every device
+ * - a folder renamed here onto a name another device made meanwhile: its notes
+ *   join that folder, the old folder goes from the cloud
+ * - a note deleted here while its merged version (a push conflict) uploads: the
+ *   deletion is pushed next
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -910,5 +916,91 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["notes/", "notes/moved/", "notes/moved/Y.md"]);
         expect(Object.keys(a.userFiles()).sort()).toEqual(["notes/moved/Y.md"]);
         expect(folders(a)).toEqual(["notes", "notes/moved"]);
+    });
+
+    it("one folder moved on two devices keeps its folders where the later move put it", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const c = await make("C");
+        await a.ops.createFolder("notes");
+        await a.ops.createFolder("notes/sub");
+        await a.ops.createFolder("notes/sub/deep");
+        await syncAll([a, c]);
+        await c.ops.rename("notes/sub", "notes/moved");
+        await a.ops.createFolder("archive");
+        await a.ops.rename("notes/sub", "archive/sub");
+        await sync(a);
+        await syncAll([c, a]);
+        await syncAll([c, a]);
+        expect(cloud()).toEqual(["archive/", "notes/", "notes/moved/", "notes/moved/deep/"]);
+        expect(folders(c)).toEqual(["archive", "notes", "notes/moved", "notes/moved/deep"]);
+        expect(folders(a)).toEqual(["archive", "notes", "notes/moved", "notes/moved/deep"]);
+    });
+
+    it("a folder renamed onto a folder made elsewhere meanwhile joins it and leaves nothing behind", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Archive 2/X.md", "x");
+        await syncAll([a, b]);
+        await a.userCreate("archive/Y.md", "y");
+        await sync(a);
+        await b.ops.rename("Archive 2", "archive");
+        // Ordinary syncs (no full scan, which finds the leftover later): gone by then
+        for (let i = 0; i < 3; i++) {
+            await sync(b);
+            await sync(a);
+        }
+        expect(cloud()).toEqual(["archive/", "archive/X.md", "archive/Y.md"]);
+        await syncAll([b, a]);
+        expect(cloud()).toEqual(["archive/", "archive/X.md", "archive/Y.md"]);
+        expect(folders(a)).toEqual(["archive"]);
+        expect(folders(b)).toEqual(["archive"]);
+    });
+
+    it("a note deleted while its merged version uploads is deleted everywhere", async () => {
+        const { make, sync, syncAll, cloud } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("notes/sub/X.md", "line 1\nline 2\nline 3\n");
+        await a.userCreate("Keep.md", "keep");
+        await syncAll([a, b]);
+        await a.userEdit("notes/sub/X.md", "line 1 A\nline 2\nline 3\n");
+        const ad = (a as unknown as { ctx: { adapter: { getChanges(...x: unknown[]): Promise<unknown>; uploadFile(...x: unknown[]): Promise<unknown> } } }).ctx.adapter;
+        const changes = ad.getChanges.bind(ad);
+        const upload = ad.uploadFile.bind(ad);
+        let editedElsewhere = false;
+        let uploads = 0;
+        let deleted = false;
+        // B's edit lands right after A read the change feed: A's push finds it and merges
+        ad.getChanges = async (...x: unknown[]) => {
+            const got = await changes(...x);
+            if (!editedElsewhere) {
+                editedElsewhere = true;
+                await b.userEdit("notes/sub/X.md", "line 1\nline 2\nline 3 B\n");
+                await sync(b);
+            }
+            return got;
+        };
+        ad.uploadFile = async (...x: unknown[]) => {
+            const got = await upload(...x);
+            if (x[0] === "notes/sub/X.md" && ++uploads === 1) {
+                await a.userDelete("notes/sub/X.md");
+                deleted = true;
+                await new Promise((r) => setTimeout(r, 0));
+            }
+            return got;
+        };
+        await sync(a);
+        ad.getChanges = changes;
+        ad.uploadFile = upload;
+        expect(editedElsewhere && deleted).toBe(true);
+        for (let i = 0; i < 3; i++) {
+            await sync(a);
+            await sync(b);
+        }
+        expect(cloud()).toEqual(["Keep.md", "notes/", "notes/sub/"]);
+        expect(Object.keys(a.userFiles())).toEqual(["Keep.md"]);
+        expect(Object.keys(b.userFiles())).toEqual(["Keep.md"]);
     });
 });
