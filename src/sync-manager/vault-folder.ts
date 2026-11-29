@@ -188,6 +188,14 @@ export interface ConversionBase {
      * follows, as before the cleanup.
      */
     skipped?: Record<string, string>;
+    /**
+     * Every version the conversion uploaded into the new folder: content (plain
+     * hash) -> its cloud hash there, by path. A device that follows with a file
+     * the vault changed since finds the version it last synced in the new file's
+     * history by it: the merge base of an edit made here meanwhile. The hash of
+     * the old folder never names a version of the new file.
+     */
+    versions?: Record<string, Record<string, string>>;
 }
 
 export const NO_CONVERSION_BASE: ConversionBase = { paths: {}, cleaned: false };
@@ -198,13 +206,17 @@ export function conversionBaseOf(
     ids: Record<string, string>,
     scanPlain: Record<string, string>,
     cleaned: boolean,
+    uploaded: Record<string, Record<string, string>> = {},
 ): ConversionBase {
     const paths: Record<string, string> = {};
+    const versions: Record<string, Record<string, string>> = {};
+    for (const [path, byPlain] of Object.entries(uploaded)) versions[path] = { ...byPlain };
     for (const [path, e] of Object.entries(index)) {
         const content = e.plainHash ?? e.hash;
         if (content) paths[path] = content;
+        if (e.plainHash && e.hash) (versions[path] ??= {})[e.plainHash.toLowerCase()] = e.hash.toLowerCase();
     }
-    return { paths, scan, ids, scanPlain, cleaned };
+    return { paths, scan, ids, scanPlain, cleaned, versions };
 }
 
 function stringMap(value: unknown): Record<string, string> | undefined {
@@ -223,11 +235,20 @@ export function parseConversionBase(text: string): ConversionBase {
             scanPlain?: unknown;
             cleaned?: unknown;
             skipped?: unknown;
+            versions?: unknown;
         };
         const scan = stringMap(doc.scan);
         const ids = stringMap(doc.ids);
         const scanPlain = stringMap(doc.scanPlain);
         const skipped = stringMap(doc.skipped);
+        let versions: Record<string, Record<string, string>> | undefined;
+        if (doc.versions && typeof doc.versions === "object") {
+            versions = {};
+            for (const [p, byPlain] of Object.entries(doc.versions)) {
+                const m = stringMap(byPlain);
+                if (m) versions[p] = m;
+            }
+        }
         return {
             paths: stringMap(doc.paths) ?? {},
             ...(scan ? { scan } : {}),
@@ -235,6 +256,7 @@ export function parseConversionBase(text: string): ConversionBase {
             ...(scanPlain ? { scanPlain } : {}),
             cleaned: doc.cleaned === true,
             ...(skipped ? { skipped } : {}),
+            ...(versions ? { versions } : {}),
         };
     } catch {
         return { ...NO_CONVERSION_BASE };
@@ -450,8 +472,12 @@ export async function rebaseOntoVaultFolder(
             // untouched file here would be replaced by the vault's without a trace
             if ((there === mine || there === null) && (await localContent(path)) === lastSynced) count.unsure.push(path);
         }
-        // The old folder's hash never equals a hash of the new file: "an older version"
-        const hash = same ? now.hash : old.hash;
+        // The version this device last synced, as the conversion uploaded it: the
+        // base of an edit made here since (the merge finds it in the new file's
+        // history). Otherwise the old folder's hash, which never equals a hash of
+        // the new file: "an older version", not to be found there.
+        const converted = base.versions?.[from ?? path]?.[lastSynced.toLowerCase()];
+        const hash = same ? now.hash : (converted ?? old.hash);
         const entry = {
             fileId: now.fileId,
             mtime: old.mtime,

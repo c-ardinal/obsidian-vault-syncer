@@ -22,7 +22,8 @@
  * - an edit made on the running device before it noticed the conversion is kept
  * - an edit made in the converted vault meanwhile reaches the running device
  *   without a conflict copy when the note was untouched there; a note edited on
- *   both sides keeps both edits
+ *   both sides keeps both edits; edits that do not overlap are merged from the
+ *   converted version as the base, without a conflict copy
  * - no file is renamed to "name (2)", in the cloud or on a device
  * - a note deleted in the converted vault meanwhile comes back (never lost)
  * - the same holds when the running device is restarted instead
@@ -302,6 +303,54 @@ describe("vault converted while another device runs (Drive)", () => {
             // Created on A before it knew of the conversion: never part of the
             // converted vault, so it is uploaded, not taken for a deleted note
             expect(fb["late.md"]).toBe("late\n");
+        });
+    }
+
+    // Real-device report (0.19.4): the device that followed the conversion had
+    // changed the plugin's settings file (it turns the add-on on there), the
+    // converting device had changed it after the swap too. The base of the
+    // merge is the version both last shared, the converted one: looked up by
+    // the old folder's hash, it was never found in the new file's history, and
+    // every such file became a conflict copy instead of being merged.
+    for (const addon of [true, false]) {
+        it(`a file edited on both sides after the conversion is merged, not copied (add-on ${addon ? "installed" : "missing"})`, async () => {
+            const t = await setup();
+            const a = await t.make("A", addon);
+            const b = await t.make("B");
+            const settings = (enabled: boolean, interval: number) =>
+                JSON.stringify({ e2eeEnabled: enabled, interval, theme: "dark" }, null, 2);
+            await a.dev.userCreate("open-data.json", settings(false, 10));
+            await a.dev.userCreate("note.md", "first\n\nmiddle\n\nlast\n");
+            await t.sync(a.dev);
+            await t.sync(b.dev);
+            await t.sync(a.dev);
+
+            await t.convert(b.dev);
+            await b.dev.userEdit("open-data.json", settings(true, 10));
+            await b.dev.userEdit("note.md", "first\nB's line\n\nmiddle\n\nlast\n");
+            await t.sync(b.dev);
+
+            // A notices the conversion and stops
+            await t.sync(a.dev);
+            expect(a.dev.settings.e2eeEnabled).toBe(true);
+            // Meanwhile A changes both files (A's settings file turns the add-on on, too)
+            await a.dev.userEdit("open-data.json", JSON.stringify({ e2eeEnabled: true, interval: 30, theme: "dark" }, null, 2));
+            await a.dev.userEdit("note.md", "first\n\nmiddle\n\nlast\nA's line\n");
+            if (!addon) a.install();
+            await a.engine.unlockVault("LOCK", PASSWORD);
+            for (let i = 0; i < 3; i++) {
+                await t.sync(a.dev);
+                await t.sync(b.dev);
+            }
+
+            const fa = a.dev.userFiles();
+            const fb = b.dev.userFiles();
+            expect(Object.keys({ ...fa, ...fb }).filter((p) => p.includes("(Conflict ")), "no conflict copy").toEqual([]);
+            expect(fa).toEqual(fb);
+            expect(JSON.parse(fa["open-data.json"])).toEqual({ e2eeEnabled: true, interval: 30, theme: "dark" });
+            expect(fa["note.md"]).toBe("first\nB's line\n\nmiddle\n\nlast\nA's line\n");
+            expect(t.logs.filter((l) => /No base revision found/.test(l))).toEqual([]);
+            for (const [p, bytes] of Object.entries(t.vaultFiles())) expect(decryptable(bytes), p).toBe(true);
         });
     }
 

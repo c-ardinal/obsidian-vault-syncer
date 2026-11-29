@@ -96,6 +96,11 @@ export class MigrationService {
      * here. Part of the converted vault's shared index, not of this device's own.
      */
     private carried: LocalFileIndex = {};
+    /**
+     * Every version this run uploaded into the converted vault: path -> content
+     * (plain hash) -> its cloud hash there (see ConversionBase.versions)
+     */
+    private uploaded: Record<string, Record<string, string>> = {};
     /** Cloud ids of the migration lock(s) this run created */
     private ownLockIds: string[] = [];
     /** The vault folder as it was when this run started */
@@ -168,6 +173,7 @@ export class MigrationService {
         this.startRootId = await this.lockService.getFolderId(this.baseAdapter.vaultName);
         this.conv = {};
         this.carried = {};
+        this.uploaded = {};
         this.syncedHashes = new Map(Object.entries(this.ctx.index).map(([p, e]) => [p, e.hash]));
         this.dirtyAtStart = new Set(this.ctx.dirtyPaths?.keys() ?? []);
         this.syncedPlainHashes = new Map(
@@ -341,6 +347,7 @@ export class MigrationService {
             ? await tempEncryptedAdapter.uploadFile(path, content, mtime, existingFileId)
             : await tempEncryptedAdapter.uploadFile(path, content, mtime);
         const plainHash = await hashContent(content);
+        this.recordUpload(path, plainHash, result.hash);
         const entry = this.conv[path] || this.ctx.localIndex[path] || { path, size: content.byteLength, mtime };
         this.conv[path] = {
             ...entry,
@@ -352,6 +359,11 @@ export class MigrationService {
             fileId: result.id,
         };
         return result;
+    }
+
+    private recordUpload(path: string, plainHash: string, hash: string | undefined): void {
+        if (!hash) return;
+        (this.uploaded[path] ??= {})[plainHash.toLowerCase()] = hash.toLowerCase();
     }
 
     /** In the vault, but left out of sync on this device by its own settings */
@@ -416,6 +428,7 @@ export class MigrationService {
                 const content = await this.baseAdapter.downloadFile(f.id);
                 this.carried[f.path] = await this.carryOver(tempEncryptedAdapter, f.path, content, f.mtime);
                 this.scanBase[f.path] = this.carried[f.path].plainHash as string;
+                this.recordUpload(f.path, this.scanBase[f.path], this.carried[f.path].hash);
                 continue;
             }
             seen.add(f.path);
@@ -858,7 +871,14 @@ export class MigrationService {
         await tempEncryptedAdapter.uploadFile(
             `${this.ctx.pluginDir}/${REMOTE_FILES.conversionBase}`,
             new TextEncoder().encode(JSON.stringify(
-                    conversionBaseOf({ ...this.carried, ...this.conv }, this.scan, this.scanIds, this.scanBase, soleDevice),
+                    conversionBaseOf(
+                        { ...this.carried, ...this.conv },
+                        this.scan,
+                        this.scanIds,
+                        this.scanBase,
+                        soleDevice,
+                        this.uploaded,
+                    ),
                 ),).buffer,
             Date.now(),
         );
@@ -963,6 +983,7 @@ export class MigrationService {
         this.ctx.index = structuredClone({ ...this.carried, ...this.conv });
         this.conv = {};
         this.carried = {};
+        this.uploaded = {};
 
         // 6. Reset adapter caches to force re-discovery of the new vaultRootId
         // This is CRITICAL to prevent syncing into the Backup folder (which has the old ID)
