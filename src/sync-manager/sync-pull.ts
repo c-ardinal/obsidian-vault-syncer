@@ -420,6 +420,20 @@ async function deletedInThisVersion(ctx: SyncContext, path: string, content: Arr
 }
 
 /**
+ * Where a note deleted in the cloud is here now: renamed since the deletion was
+ * planned (alone or with its folder), it is deleted at its new name. At the old
+ * one nothing was left to delete, and the note stayed here, gone in the cloud.
+ * A deletion held back at the old name stays held.
+ */
+function deletedNoteNow(ctx: SyncContext, planned: string, fileId: string, decision: PlanDecision): string {
+    if (ctx.index[planned]?.fileId === fileId || !decision.allows("delete-local", planned)) return planned;
+    const now = Object.entries(ctx.index).find(([, e]) => e.fileId === fileId)?.[0];
+    if (!now || now === ctx.pluginDataPath) return planned;
+    ctx.recentlyDeletedFromRemote.add(now);
+    return now;
+}
+
+/**
  * Apply a deletion made on another device. If the local file changed since our
  * last sync (an edit made here, or a brand-new note created at the same path),
  * the edit wins: the file is kept and uploaded again as a new file instead of
@@ -614,7 +628,9 @@ async function settleWaitingDeletions(ctx: SyncContext): Promise<boolean> {
         step: "pull",
         changes: settled.map((path) => ({ action: "delete-local", path, kind: "file" })),
     });
-    for (const path of settled) {
+    for (const planned of settled) {
+        // Renamed here while the deletion was reviewed: deleted where it is now
+        const path = deletedNoteNow(ctx, planned, waiting.find(([p]) => p === planned)![1].fileId, decision);
         try {
             if (await applyRemoteDeletion(ctx, path, decision)) {
                 ctx.logger.markActionTaken();
@@ -1791,18 +1807,22 @@ async function processChangePage(
                 localDeletions.push(pathToDelete);
                 tasks.push(async () => {
                     try {
+                        // Renamed here since the page was planned (alone or with its
+                        // folder): deleted where it is now. At the old name nothing was
+                        // left to delete, and the note stayed here (gone in the cloud).
+                        const at = deletedNoteNow(ctx, pathToDelete, change.fileId, decision);
                         // Another file of this page took the name meanwhile (the deleted
                         // one had already left it here): that file is not what was deleted.
-                        const holder = ctx.index[pathToDelete]?.fileId;
+                        const holder = ctx.index[at]?.fileId;
                         if (holder && holder !== change.fileId) {
-                            await ctx.log(`[Smart Pull] ${pathToDelete} now holds another file. Not deleting it.`, "debug");
+                            await ctx.log(`[Smart Pull] ${at} now holds another file. Not deleting it.`, "debug");
                             return;
                         }
-                        if (!(await applyRemoteDeletion(ctx, pathToDelete, decision))) return;
+                        if (!(await applyRemoteDeletion(ctx, at, decision))) return;
                         ctx.logger.markActionTaken();
                         completed.count++;
-                        await ctx.log(`[Smart Pull] Deleted: ${pathToDelete}`, "info");
-                        await ctx.notify("noticeFileTrashed", basename(pathToDelete));
+                        await ctx.log(`[Smart Pull] Deleted: ${at}`, "info");
+                        await ctx.notify("noticeFileTrashed", basename(at));
                     } catch (e) {
                         await ctx.log(
                             `[Smart Pull] Delete failed: ${pathToDelete} - ${String(e)}`,

@@ -65,6 +65,8 @@
  *   folder is moved, with the folders inside it
  * - a folder moved out of a folder then deleted, the move failing once: the
  *   folder is not removed with the deleted one, and moved next sync
+ * - a note deleted elsewhere, its folder renamed here while the pull runs: the
+ *   note is deleted at its new place
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -875,5 +877,38 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect((await ad.getFileMetadata("C/Empty"))?.id).toBe(empty);
         expect(folders(a)).toEqual(["C", "C/Empty"]);
         expect(folders(b)).toEqual(["C", "C/Empty"]);
+    });
+
+    it("a note deleted elsewhere is deleted here when its folder was renamed during the pull", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await b.userCreate("notes/sub/X.md", "x");
+        await b.userCreate("notes/sub/Y.md", "y");
+        await syncAll([b, a]);
+        await b.userEdit("notes/sub/Y.md", "y2");
+        await b.userDelete("notes/sub/X.md");
+        await sync(b);
+        const ctx = (a as unknown as { ctx: { settings: { concurrency: number }; adapter: { getFileMetadata(p: string): Promise<{ id: string } | null>; downloadFile(id: string, ...x: unknown[]): Promise<ArrayBuffer> } } }).ctx;
+        ctx.settings.concurrency = 1;
+        const yId = (await ctx.adapter.getFileMetadata("notes/sub/Y.md"))!.id;
+        const download = ctx.adapter.downloadFile.bind(ctx.adapter);
+        let renamed = false;
+        ctx.adapter.downloadFile = async (id: string, ...x: unknown[]) => {
+            if (id === yId && !renamed) {
+                renamed = true;
+                await a.ops.rename("notes/sub", "notes/moved");
+                await new Promise((r) => setTimeout(r, 0));
+            }
+            return download(id, ...x);
+        };
+        await sync(a);
+        ctx.adapter.downloadFile = download;
+        expect(renamed).toBe(true);
+        await syncAll([a, b]);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["notes/", "notes/moved/", "notes/moved/Y.md"]);
+        expect(Object.keys(a.userFiles()).sort()).toEqual(["notes/moved/Y.md"]);
+        expect(folders(a)).toEqual(["notes", "notes/moved"]);
     });
 });
