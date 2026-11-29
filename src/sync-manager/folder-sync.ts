@@ -272,8 +272,20 @@ async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string
             s.notMade.add(placeId);
             continue;
         }
+        // Ours: the folder is here (put there from it); the ones inside moved with it
+        // as they were here (one not made here stays so)
+        if (ours) {
+            if (placeId === id) s.notMade.delete(placeId);
+            continue;
+        }
+        // Waiting: not made here yet. Made once the change is pushed (at its place
+        // then), as a folder let in is. Taken as made, it was never made here (a
+        // folder made inside by another device before this one's move of it).
+        if (waitsForLocalChange(ctx, p, from.get(placeId))) {
+            s.notMade.add(placeId);
+            continue;
+        }
         s.notMade.delete(placeId);
-        if (ours || waitsForLocalChange(ctx, p, from.get(placeId))) continue;
         // Made first, then known: an app killed in between finds a folder it does not
         // know (pushed again, a no-op), never a known one missing (deleted in the cloud)
         if (await makeLocalFolder(ctx, p)) await ctx.log(`[Folders] Made folder from the cloud: ${p}`, "debug");

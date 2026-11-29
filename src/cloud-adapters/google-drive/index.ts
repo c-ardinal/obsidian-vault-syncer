@@ -930,6 +930,11 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
             }
         };
         walk(rootId, "");
+        // Listed when the change feed starts anew: folder moves before it are not
+        // listed there, so paths cached from before may be stale (as when the feed
+        // tells of a folder change). Kept, an upload went into a folder another
+        // device had moved away, under its new name, and the old place was lost.
+        this.pathResolver.forgetPaths();
         return out;
     }
 

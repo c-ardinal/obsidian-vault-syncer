@@ -54,6 +54,8 @@
  *   it (before that one was removed here): the moved one is not left behind
  * - a folder deleted elsewhere inside a folder renamed here (rename not pushed yet):
  *   gone from the renamed folder too
+ * - a folder another device made inside a folder renamed here (rename not pushed
+ *   yet): made here at its place in the renamed folder
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -703,5 +705,20 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["M/", "M/Keep.md"]);
         expect(folders(a)).toEqual(["M"]);
         expect(folders(c)).toEqual(["M"]);
+    });
+
+    it("a folder made elsewhere inside a folder renamed here is made in the renamed one", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("notes/sub/Keep.md", "keep");
+        await syncAll([a, b]);
+        await a.ops.rename("notes/sub", "notes/moved");
+        await b.ops.createFolder("notes/sub/deep");
+        await sync(b);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["notes/", "notes/moved/", "notes/moved/Keep.md", "notes/moved/deep/"]);
+        expect(folders(a)).toEqual(["notes", "notes/moved", "notes/moved/deep"]);
+        expect(folders(b)).toEqual(["notes", "notes/moved", "notes/moved/deep"]);
     });
 });
