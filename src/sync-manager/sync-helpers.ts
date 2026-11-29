@@ -84,6 +84,14 @@ function mergeOriginsForUpload(ctx: SyncHelpersCtx, index: LocalFileIndex): Merg
     return out;
 }
 
+/**
+ * The cloud version `hash` holds the versions `from` too (found by a merge here: ours
+ * merged with it came out as exactly that version). Uploaded with the next index.
+ */
+export function noteMergedIn(ctx: SyncHelpersCtx, hash: string, from: string[]): void {
+    noteIncludes(ctx, hash, from);
+}
+
 /** The versions the cloud version with this hash was merged from, as far as known here */
 export function includesOf(ctx: SyncHelpersCtx, hash: string | undefined): string[] {
     return (hash && knownIncludes.get(ctx)?.get(hash.toLowerCase())) || [];
@@ -322,11 +330,11 @@ const indexMergedFrom = new CtxState<string>("indexMergedFrom", "Hash of the clo
  * before ours is not the one we merged with, upload again on the next sync (by
  * then the pull has brought their changes into our index).
  */
-export async function checkIndexOverwrite(ctx: SyncContext, uploaded: { id: string; hash?: string }): Promise<void> {
+export async function checkIndexOverwrite(ctx: SyncContext, uploaded: { id: string; hash?: string }): Promise<boolean> {
     const mergedFrom = indexMergedFrom.get(ctx);
     indexMergedFrom.delete(ctx);
-    if (mergedFrom === undefined || !uploaded.hash || !capabilitiesOf(ctx.adapter).revisions) return;
-    if (!ctx.adapter.listRevisions) return;
+    if (mergedFrom === undefined || !uploaded.hash || !capabilitiesOf(ctx.adapter).revisions) return false;
+    if (!ctx.adapter.listRevisions) return false;
     try {
         // In the order the cloud stored them (Drive lists revisions oldest first). Not
         // by modified time: that is the time the uploader sent, and an upload held up
@@ -334,9 +342,9 @@ export async function checkIndexOverwrite(ctx: SyncContext, uploaded: { id: stri
         // before it, which then looked like it came after ours and was missed.
         const revisions = await ctx.adapter.listRevisions(ctx.pluginDataPath, uploaded.id);
         const ours = revisions.map((r) => r.hash?.toLowerCase()).lastIndexOf(uploaded.hash.toLowerCase());
-        if (ours < 0) return;
+        if (ours < 0) return false;
         const before = ours > 0 ? revisions[ours - 1].hash?.toLowerCase() : "";
-        if (before === undefined || before === mergedFrom) return;
+        if (before === undefined || before === mergedFrom) return false;
         markIndexUploadOwed(ctx);
         await ctx.log("[Index] Another device uploaded the index at the same time. Uploading ours again next sync.", "info");
         // Ours replaced theirs: files only their index listed (a file it pushed that we
@@ -346,8 +354,10 @@ export async function checkIndexOverwrite(ctx: SyncContext, uploaded: { id: stri
             const bytes = await ctx.adapter.getRevisionContent(ctx.pluginDataPath, revisions[ours - 1].id, uploaded.id);
             await owePullsFromIndex(ctx, (await parseRemoteIndexBytes(ctx, bytes)).index);
         }
+        return true;
     } catch {
         // History unavailable: nothing to check against
+        return false;
     }
 }
 
@@ -528,6 +538,17 @@ export async function buildRemoteIndexPayload(ctx: SyncHelpersCtx): Promise<Arra
                     mine.hash &&
                     entry.hash.toLowerCase() !== mine.hash.toLowerCase()
                 ) {
+                    // Another file under this name that is gone from the cloud: a stale
+                    // entry (a device whose upload of a deleted file failed). Ours is
+                    // the current one, and taking theirs hid it from first syncs.
+                    if (
+                        entry.fileId &&
+                        mine.fileId &&
+                        entry.fileId !== mine.fileId &&
+                        !(await ctx.adapter.fileExistsById(entry.fileId).catch(() => true))
+                    ) {
+                        continue;
+                    }
                     merged[path] = entry;
                     kept++;
                 }
@@ -600,11 +621,14 @@ export async function buildRemoteIndexPayload(ctx: SyncHelpersCtx): Promise<Arra
     // A merge of ours carries the versions the remote version it merged carried
     // (another device's merge of a version our upload had replaced, see
     // overwrite-recovery): kept transitively, a few at most.
+    // A plain edit on top of such a version carries them as well: a device repairing a
+    // version replaced before it otherwise found the newest version unrelated to it and
+    // saved a conflict copy of lines edited since.
     for (const [p, e] of Object.entries(merged)) {
-        if (!e.includes || !e.ancestorHash) continue;
+        if (!e.ancestorHash || !e.hash || e.hash.toLowerCase() === e.ancestorHash.toLowerCase()) continue;
         const inherited = includesOf(ctx, e.ancestorHash);
         if (inherited.length === 0) continue;
-        merged[p] = { ...e, includes: [...new Set([...e.includes, ...inherited])].slice(0, 8) };
+        merged[p] = { ...e, includes: [...new Set([...(e.includes ?? []), ...inherited])].slice(0, 8) };
     }
     for (const [p, e] of Object.entries(merged)) {
         if (e.remoteDeletionSeenAt === undefined) continue;

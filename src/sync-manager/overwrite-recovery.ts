@@ -7,7 +7,7 @@ import { getRevisionContent, listRevisions, supportsHistory } from "./history";
 import { perform3WayMerge } from "./merge";
 import { acquireMergeLock, releaseMergeLock, saveLocalIndex } from "./state";
 import { CtxState } from "./context-state";
-import { downloadRemoteIndex, forgetAttemptedUpload, includesOf, recordAttemptedUpload } from "./sync-helpers";
+import { downloadRemoteIndex, forgetAttemptedUpload, includesOf, markIndexUploadOwed, recordAttemptedUpload } from "./sync-helpers";
 
 /** Files we can merge line by line; anything else keeps the newest version. */
 export function isMergeableText(path: string): boolean {
@@ -205,7 +205,7 @@ async function detectOverwrite(ctx: SyncContext, path: string, check: PendingChe
  * Retry the repairs we could not do yet. Called after each sync, when our copy of
  * the note has had a chance to catch up with the newest version in the cloud.
  */
-export async function retryOverwriteRepairs(ctx: SyncContext): Promise<void> {
+export async function retryOverwriteRepairs(ctx: SyncContext): Promise<boolean> {
     const watches = lateLandings.get(ctx);
     for (const [path, w] of [...(watches ?? [])]) {
         if (Date.now() > w.until) {
@@ -229,7 +229,8 @@ export async function retryOverwriteRepairs(ctx: SyncContext): Promise<void> {
         await detectOverwrite(ctx, key.split("\0")[0], check);
     }
     const pending = pendingRepairs.get(ctx);
-    if (!pending || pending.size === 0) return;
+    if (!pending || pending.size === 0) return false;
+    let repaired = false;
     for (const [listedPath, repair] of [...pending]) {
         let path = listedPath;
         if (ctx.localIndex[path]?.fileId !== repair.fileId) {
@@ -260,8 +261,9 @@ export async function retryOverwriteRepairs(ctx: SyncContext): Promise<void> {
         // Wait until our copy matches the cloud: local edits are pushed first, and a
         // newer remote version is pulled first, so we merge into the newest content.
         if (ctx.dirtyPaths.has(path) || entry.pendingConflict) continue;
-        await repairUnderLock(ctx, path, repair, entry.hash.toLowerCase());
+        if (await repairUnderLock(ctx, path, repair, entry.hash.toLowerCase())) repaired = true;
     }
+    return repaired;
 }
 
 /**
@@ -272,16 +274,46 @@ async function mergedByOthers(ctx: SyncContext, path: string, repair: PendingRep
     const over = repair.overwrittenHash.toLowerCase();
     // Our current upload was merged on top of a version that was merged from it
     const ours = ctx.index[path];
-    if (ours?.hash?.toLowerCase() === headHash.toLowerCase() && includesOf(ctx, ours.ancestorHash).includes(over)) return true;
+    if (ours?.hash?.toLowerCase() === headHash.toLowerCase() && mergedFrom(ctx, ours.ancestorHash, over)) return true;
     try {
         const meta = await ctx.adapter.getFileMetadata(ctx.pluginDataPath);
         if (!meta?.id) return false;
+        // Reading the shared index also learns its merge records ("merges"): they outlive
+        // the file's entry, which another device's later index upload may already have
+        // set back to an older version. Checked by the entry alone, the replaced version
+        // merged in by the head was missed and repaired again as a conflict.
         const entry = (await downloadRemoteIndex(ctx, meta.id))[path];
+        if (mergedFrom(ctx, headHash, over)) return true;
         if (!entry?.hash || entry.hash.toLowerCase() !== headHash.toLowerCase()) return false;
-        return [...(entry.includes ?? []), ...includesOf(ctx, entry.ancestorHash)].some((h) => h.toLowerCase() === over);
+        return (entry.includes ?? []).some((h) => h.toLowerCase() === over) || mergedFrom(ctx, entry.ancestorHash, over);
     } catch {
         return false;
     }
+}
+
+/**
+ * The version `hash` was merged from `target`, directly or through the versions it was
+ * merged from (a merge of a repair of a merge): followed a few steps, as far as known.
+ */
+function mergedFrom(ctx: SyncContext, hash: string | undefined, target: string): boolean {
+    if (!hash) return false;
+    const seen = new Set<string>();
+    let frontier = [hash.toLowerCase()];
+    for (let depth = 0; depth < 8 && frontier.length > 0; depth++) {
+        const next: string[] = [];
+        for (const h of frontier) {
+            for (const from of includesOf(ctx, h)) {
+                const f = from.toLowerCase();
+                if (f === target) return true;
+                if (!seen.has(f)) {
+                    seen.add(f);
+                    next.push(f);
+                }
+            }
+        }
+        frontier = next;
+    }
+    return false;
 }
 
 async function repairUnderLock(
@@ -398,9 +430,15 @@ async function repairUnderLock(
             // Naming the overwritten version here made third devices merge from that
             // older version, and lines changed since looked like conflicting edits.
             ancestorHash: head.hash.toLowerCase(),
+            // The replaced version is merged in now. Not recorded, a device that merged
+            // this repair later still repaired the same replacement again: the replaced
+            // device's newer edits of the same lines looked like a conflict with it.
+            // The index upload adds what the version built on carries (see includesOf).
+            includes: [repair.overwrittenHash.toLowerCase()],
         };
         ctx.index[path] = { ...entry };
         ctx.localIndex[path] = { ...entry };
+        markIndexUploadOwed(ctx);
         // Typed into during the upload: that edit is still to be pushed. Clearing the
         // mark here dropped it, and the note stayed different from the cloud for good.
         const now = await ctx.vault.readBinary(path).catch(() => null);
