@@ -541,6 +541,10 @@ export class SimDevice {
             dirtyPaths: [...this.ctx.dirtyPaths.keys()],
             /** Changes the pull could not apply yet, retried by the next sync */
             pendingPulls: [...pendingPullsOf(this.ctx).values()].map((p) => p.file.path),
+            /** Deletions of our uploads waiting for the deleting device's mark */
+            waitingDeletions: Object.entries(this.ctx.index)
+                .filter(([, e]) => e.remoteDeletionSeenAt !== undefined)
+                .map(([p]) => p),
             pendingConflicts: Object.entries(this.ctx.localIndex)
                 .filter(([, e]: any) => e.pendingConflict)
                 .map(([p]) => p),

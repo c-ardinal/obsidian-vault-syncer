@@ -8,7 +8,7 @@ import {
 } from "./folder-sync";
 import { capabilitiesOf, type CloudChanges, type CloudFile } from "../types/adapter";
 import { noteRecordChange } from "./device-registry";
-import { isQuietCycle, takePeekedChanges } from "./change-peek";
+import { DELETION_MARK_WAIT_MS, isQuietCycle, takePeekedChanges } from "./change-peek";
 import { removeRemote } from "./remote-deletion";
 import { PlanDecision, reviewPlan } from "./sync-plan";
 import type { CommunicationData } from "./types";
@@ -486,12 +486,6 @@ async function applyRemoteDeletion(ctx: SyncContext, path: string, decision: Pla
     return true;
 }
 
-/**
- * How long a deletion of our own upload waits for the deleting device's mark when
- * the shared index does not change meanwhile (a build without marks, or a device
- * that was closed before uploading its index).
- */
-const DELETION_MARK_WAIT_MS = 10 * 60 * 1000;
 /** fileId -> hash of the shared index when we started waiting for its deletion mark */
 const deletionWaitIndex = new CtxState<Map<string, string>>(
     "deletionWaitIndex",
@@ -508,6 +502,9 @@ const deletionWaitIndex = new CtxState<Map<string, string>>(
  *   as a new file (an edit wins over a deletion, as everywhere else);
  * - any other version (ours, or a later one built on it): delete here as well;
  * - no mark yet: its index upload may still be on its way, wait for it.
+ * A new note of ours replaced nothing: a device that deleted it knowingly left a
+ * mark. Without one after the wait, nobody deleted it as such (it landed in a
+ * folder another device removed right after its last check): it is kept.
  */
 async function weighRemoteDeletion(
     ctx: SyncContext,
@@ -523,8 +520,9 @@ async function weighRemoteDeletion(
     const replaced = [entry.lastAction === "push" ? entry.ancestorHash : undefined, ctx.localIndex[path]?.ownPushBase]
         .filter((h): h is string => !!h && h.toLowerCase() !== entry.hash!.toLowerCase())
         .map((h) => h.toLowerCase());
-    if (replaced.length === 0) return "delete";
     const mark = deletionMarkOf(ctx, fileId);
+    const newNote = replaced.length === 0;
+    if (newNote && mark) return "delete";
     const waits = deletionWaitIndex.get(ctx) ?? new Map<string, string>();
     if (mark) {
         waits.delete(fileId);
@@ -559,10 +557,16 @@ async function weighRemoteDeletion(
     const indexMoved = startedWith !== undefined && indexHash !== undefined && indexHash !== startedWith;
     if (!indexMoved && now - entry.remoteDeletionSeenAt < DELETION_MARK_WAIT_MS) return "wait";
     // The shared index changed without a mark (or we waited long enough): the
-    // deleting device leaves none. Delete as before.
+    // deleting device leaves none. Delete as before, but a new note of ours: no
+    // device deleted it as such (gone with a folder removed after its last check).
     waits.delete(fileId);
     delete entry.remoteDeletionSeenAt;
-    return "delete";
+    if (!newNote) return "delete";
+    delete ctx.index[path];
+    delete ctx.localIndex[path];
+    ctx.dirtyPaths.set(path, Date.now());
+    await ctx.log(`[Smart Pull] ${path} went from the cloud with no device deleting it. Keeping it and uploading it again.`, "warn");
+    return "kept";
 }
 
 /** The version we last know of in the cloud is our own upload (confirmed or not). */

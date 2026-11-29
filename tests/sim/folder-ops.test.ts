@@ -35,6 +35,8 @@
  *   stay in the cloud and on the other device (the same for such a folder moved
  *   into a folder that is then deleted before the push, whose synced notes are
  *   still deleted: they were elsewhere in the cloud, not in the folder removed)
+ * - a new note uploaded into a folder right before another device removes that
+ *   folder (after its last check): kept on its device and sent again, not lost
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -454,5 +456,39 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["Keep.md", "X/", "X/Excluded/", "X/Excluded/x.md"]);
         expect(await a.read("X/Excluded/x.md")).toBe("left out on B");
         expect(await a.read("X/n.md")).toBe(null);
+    });
+
+    it("a new note uploaded into a folder right before another device removes it is kept", async () => {
+        const { make, sync, syncAll, cloud } = await setup();
+        const a = await make("A");
+        const c = await make("C");
+        await a.userCreate("Keep.md", "keep");
+        await a.userCreate("F/old.md", "old");
+        await syncAll([a, c]);
+        await a.ops.rmdir("F", true);
+        await c.userCreate("F/new.md", "new on C");
+        // C's upload lands after A's last check of F and before A removes it
+        const adapter = (a as unknown as { ctx: { adapter: { deleteFile(id: string): Promise<void> } } }).ctx.adapter;
+        const real = adapter.deleteFile.bind(adapter);
+        let raced = false;
+        adapter.deleteFile = async (id: string) => {
+            if (!raced) {
+                raced = true;
+                await sync(c);
+            }
+            return real(id);
+        };
+        await sync(a);
+        expect(raced).toBe(true);
+        adapter.deleteFile = real;
+        await syncAll([a, c]);
+        // C waits for a deletion mark from A (there is none: A never knew the note)
+        expect(await c.read("F/new.md")).toBe("new on C");
+        vi.useFakeTimers({ toFake: ["Date"], now: Date.now() + 11 * 60 * 1000 });
+        await syncAll([a, c]);
+        await syncAll([a, c]);
+        expect(cloud()).toEqual(["F/", "F/new.md", "Keep.md"]);
+        expect(await c.read("F/new.md")).toBe("new on C");
+        expect(await a.read("F/new.md")).toBe("new on C");
     });
 });

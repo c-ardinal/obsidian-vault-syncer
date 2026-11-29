@@ -32,6 +32,7 @@ import { SimDevice, isInternalPath } from "./sim-device";
 import type { FsPersonality } from "./sim-vault";
 import { createSimCryptoEngine } from "./sim-crypto";
 import { MassChangeGuard } from "../../src/sync-manager/mass-change-guard";
+import { DELETION_MARK_WAIT_MS } from "../../src/sync-manager/change-peek";
 
 // ───────────────────────── Config ─────────────────────────
 
@@ -932,6 +933,7 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
         let quiet = false;
         let round = 0;
         const idleCalls: Record<string, number> = {};
+        let waitedForMarks = false;
         if (failures.length === 0) {
             for (round = 1; round <= cfg.maxQuiesceRounds; round++) {
                 log("SIM", `=== ROUND ${round} ===`);
@@ -982,6 +984,17 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
                     // A change the pull could not apply (a page read before the file
                     // was deleted, its download then not found) is retried next sync
                     if ((d.describe() as { pendingPulls: string[] }).pendingPulls.length > 0) changed = true;
+                    // A deletion of its own upload waits for the deleting device's mark
+                    // (decided once the wait is over): not quiet yet, and time goes on
+                    if ((d.describe() as { waitingDeletions: string[] }).waitingDeletions.length > 0) {
+                        changed = true;
+                        waitedForMarks = true;
+                    }
+                }
+                // Devices left open: the wait for deletion marks runs out meanwhile
+                if (waitedForMarks) {
+                    waitedForMarks = false;
+                    vi.setSystemTime(Date.now() + DELETION_MARK_WAIT_MS + 1);
                 }
                 if (failures.length) break;
                 if (!changed) {
