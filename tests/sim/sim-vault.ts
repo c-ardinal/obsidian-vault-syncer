@@ -117,6 +117,13 @@ export class PersonalityVaultAdapter extends MockVaultAdapter {
             content: content.slice(0),
             mtime: this.now(),
         });
+        // As on a real disk (see RealFsVaultAdapter): no file without its folder. A
+        // folder deleted while a write into it was on its way is there again.
+        const parts = path.split("/");
+        for (let i = 1; i < parts.length; i++) {
+            const dir = parts.slice(0, i).join("/");
+            if (!this.dirs.has(this.fold(dir))) this.dirs.set(this.fold(dir), this.osName(dir));
+        }
     }
 
     override statSync(path: string) {

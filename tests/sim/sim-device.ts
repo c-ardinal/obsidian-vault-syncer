@@ -57,6 +57,10 @@ class SkewedVaultAdapter extends MockVaultAdapter {
     }
     override async writeBinary(path: string, content: ArrayBuffer): Promise<void> {
         (this as any).files.set(path, { content: content.slice(0), mtime: Date.now() + this.skewMs() });
+        // As on a real disk (see RealFsVaultAdapter): no file without its folder. A
+        // folder deleted while a write into it was on its way is there again.
+        const parts = path.split("/");
+        for (let i = 1; i < parts.length; i++) await this.mkdir(parts.slice(0, i).join("/"));
     }
 }
 
