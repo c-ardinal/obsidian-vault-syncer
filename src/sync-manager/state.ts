@@ -749,7 +749,18 @@ function writeJournal(ctx: StateCtx): Promise<void> {
     return w.queued;
 }
 
+/**
+ * Note the versions this device uploaded (see LocalFileIndex pushedHash).
+ * Called before the index goes to the disk.
+ */
+function notePushedVersions(ctx: StateCtx): void {
+    for (const e of Object.values(ctx.localIndex)) {
+        if (e.lastAction === "push" && e.hash && e.pushedHash !== e.hash) e.pushedHash = e.hash;
+    }
+}
+
 async function writeJournalNow(ctx: StateCtx): Promise<void> {
+    notePushedVersions(ctx);
     const j = journalOf(ctx);
     const changed: Record<string, unknown> = {};
     let n = 0;
@@ -805,6 +816,7 @@ export async function saveLocalIndex(ctx: StateCtx, immediate = false): Promise<
     s.localIndexDirty = false;
     s.skippedLocalIndexSaves = 0;
     const j = journalOf(ctx);
+    notePushedVersions(ctx);
     try {
         j.seq++;
         const data = JSON.stringify({
@@ -873,7 +885,7 @@ export function indexKeyFor(ctx: StateCtx, path: string): string {
         if (fold(k) !== key) continue;
         // Deleted here and not yet removed from the cloud: a note created now under
         // another spelling is a new note, not that one coming back.
-        if (!deleteIntents.get(ctx)?.has(k)) return k;
+        if (!deleteIntents.get(ctx)?.has(k) && !isVanishedUpload(ctx, k)) return k;
     }
     return path;
 }
@@ -901,6 +913,7 @@ export function markDirty(ctx: StateCtx, path: string): void {
         return;
     }
     deleteIntents.get(ctx)?.delete(path); // there again: no longer deleted
+    vanishedUploads.get(ctx)?.delete(path);
     // On a case-insensitive disk a note deleted here and created again under another
     // letter case takes the same place: it cannot sit next to the old name on any such
     // device. Uploading it as a new note while the old one was not yet removed from
@@ -909,6 +922,7 @@ export function markDirty(ctx: StateCtx, path: string): void {
     const replaced = deletedUnderOtherSpelling(ctx, path);
     if (replaced) {
         deleteIntents.get(ctx)?.delete(replaced);
+        vanishedUploads.get(ctx)?.delete(replaced);
         markRenamed(ctx, replaced, path);
         let m = replacedNotes.get(ctx);
         if (!m) replacedNotes.set(ctx, (m = new Map<string, string>()));
@@ -936,11 +950,38 @@ export function takeReplacedNote(ctx: StateCtx, path: string, oldPath: string): 
 
 function deletedUnderOtherSpelling(ctx: StateCtx, path: string): string | undefined {
     if (!ctx.caseInsensitiveFs || ctx.index[path]) return undefined;
-    const intents = deleteIntents.get(ctx);
-    if (!intents || intents.size === 0) return undefined;
+    const intents = [...(deleteIntents.get(ctx) ?? []), ...(vanishedUploads.get(ctx)?.keys() ?? [])];
+    if (intents.length === 0) return undefined;
     const fold = (p: string) => (ctx.unicodeInsensitiveFs ? p.normalize("NFC") : p).toLowerCase();
     const key = fold(path);
-    return [...intents].find((k) => k !== path && fold(k) === key && !!ctx.index[k]);
+    return intents.find(
+        (k) => k !== path && fold(k) === key && !!ctx.index[k] && (deleteIntents.get(ctx)?.has(k) || isVanishedUpload(ctx, k)),
+    );
+}
+
+/**
+ * New files that were gone from the disk when their first upload finished (deleted, or
+ * renamed with the event still on its way): path -> the uploaded file id. Not a deletion
+ * yet (see reconcileVanishedAfterUpload), but no longer the note under that name either.
+ * On Windows/macOS a note created next under another spelling of the name was taken for
+ * that note: it was uploaded into the old cloud file under the OLD name, while this
+ * device listed it under the new one.
+ */
+const vanishedUploads = new CtxState<Map<string, string>>("vanishedUploads", "New files gone from the disk when their first upload finished (path -> file id)");
+
+export function noteVanishedUpload(ctx: StateCtx, path: string, fileId: string): void {
+    let m = vanishedUploads.get(ctx);
+    if (!m) vanishedUploads.set(ctx, (m = new Map<string, string>()));
+    m.set(path, fileId);
+}
+
+/** Still the vanished upload: the entry under the name is the uploaded file. */
+function isVanishedUpload(ctx: StateCtx, path: string): boolean {
+    const id = vanishedUploads.get(ctx)?.get(path);
+    if (id === undefined) return false;
+    if (ctx.index[path]?.fileId === id) return true;
+    vanishedUploads.get(ctx)?.delete(path);
+    return false;
 }
 
 /** Vault edits reported while the engine held the path (see markDirty) */

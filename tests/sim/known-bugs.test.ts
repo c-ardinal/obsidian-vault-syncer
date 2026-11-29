@@ -1119,6 +1119,89 @@ const FIXED_REGRESSIONS: Case[] = [
         config: { seed: 3216, ...CLEAN },
         expect: [],
     },
+    {
+        title: "chaos: a deletion not pushed yet is not lost when another device's note takes the name",
+        symptom:
+            "A note renamed and then deleted here stayed in the cloud under its old name for good, missing on every device, once another device created a note under the name",
+        config: { seed: 2137, ...CHAOS },
+        expect: [],
+    },
+    {
+        title: "chaos: a note created under another letter case of a note deleted during its first upload gets the new name in the cloud",
+        symptom:
+            "On macOS/Windows the new note was uploaded into the deleted note's cloud file under the OLD letter case, and the device listed it under the new one for good",
+        config: { seed: 2380, ...CHAOS },
+        expect: [],
+    },
+    {
+        title: "e2ee + large files: a repaired note tells the shared index which replaced version it merged in",
+        symptom:
+            "A device merged another device's repair before that device's next index upload, repaired the same replaced version again and saved a conflict copy of lines its author had since edited",
+        config: { seed: 2248, ...LARGE, e2ee: true },
+        expect: [],
+    },
+    {
+        title: "chaos: a note moved here onto a name another device's note took is kept under a free name (index pull)",
+        symptom:
+            "Two devices moved different notes to the same name; the one not pushed yet became a conflict copy here and stayed in the cloud under its old name, missing on this device",
+        config: { seed: 3019, ...CHAOS },
+        expect: [],
+    },
+    {
+        title: "drive folders: a merge on top of our lost upload says it took that upload in",
+        symptom:
+            "Our upload's response was lost and another device's upload replaced it; that device later repaired the replaced version again on top of our merge and saved a conflict copy of the lines we had edited since",
+        config: { seed: 2033, ...FOLDERS, driveServer: true },
+        expect: [],
+    },
+    {
+        title: "instant events: an index upload that replaced another device's at the same time puts its merge records back at once",
+        symptom:
+            "Two devices uploaded the shared index at once; until the next sync it lacked which versions a merge had taken in, and a third device repairing a replaced version saved a conflict copy",
+        config: { seed: 2299, maxEventDelayMs: 0, network: NET },
+        expect: [],
+    },
+    {
+        title: "drive folders: a merge records the cloud version it was merged with, so what that version took in is followed",
+        symptom:
+            "A device merged a version whose device had not uploaded its index yet; a device repairing a version replaced earlier then missed that it was merged in and saved a conflict copy",
+        config: { seed: 3075, ...FOLDERS, driveServer: true },
+        expect: [],
+    },
+    {
+        title: "instant events: a merge on top of our merge not pushed yet still names the version it was made from",
+        symptom:
+            "Merged twice before the push, the result named our unpushed merge as its origin; a device repairing our replaced version saved a conflict copy",
+        config: { seed: 3219, maxEventDelayMs: 0, network: NET },
+        expect: [],
+    },
+    {
+        title: "folders: a cloud rename of a note whose folder was just moved here waits for the move event",
+        symptom:
+            "A folder was moved here while another device renamed a note in it: the pull dropped the note's entry, and the moved note went up as a second copy",
+        config: { seed: 3182, ...FOLDERS },
+        expect: [],
+    },
+    {
+        title: "chaos: a cloud rename of our own upload gone from here is not held back (our index upload would undo it)",
+        symptom:
+            "A device doing its first sync got the note under its old name: our shared index kept the old name while the rename waited",
+        config: { seed: 2032, ...CHAOS },
+        expect: [],
+    },
+    {
+        title: "drive chaos: a cloud rename of our own upload gone from here is not held back",
+        symptom: "A device lacked a renamed note: the shared index listed it under the old name",
+        config: { seed: 3162, ...CHAOS, driveServer: true },
+        expect: [],
+    },
+    {
+        title: "drive chaos: an index entry for a deleted file does not replace the current one when indexes merge",
+        symptom:
+            "A device doing its first sync lacked a note: the shared index listed the id of a deleted note under its name",
+        config: { seed: 2383, ...CHAOS, driveServer: true },
+        expect: [],
+    },
 ];
 
 function configOf(c: Case, name: string): SimConfig {

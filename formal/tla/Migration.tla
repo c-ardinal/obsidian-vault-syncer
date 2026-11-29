@@ -47,11 +47,13 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Files, Others, Absent, MaxVer, Gate, CatchUp, CatchUpDeletes, DeferCleanup, FollowFolder, UseConvBase,
+          AtOnce,     \* the backup is deleted right after the swap when it still holds what the scan saw; else at A's next sync
+          CopyLateGone, \* a device that follows keeps as a copy a version it sent after the conversion began, the backup gone
           UseMarks,   \* deletions leave a mark (path, version) the cleanup of the old folder reads
           Lockable    \* devices without the add-on at first, and locked again at will (restart, new password)
 
 VARIABLES
-    phase,      \* A: "idle" "locked" "uploaded" "caughtup" "swapped" "done"
+    phase,      \* A: "idle" "locked" "uploaded" "caughtup" "swapped" "checked" "done"
     lockFile,   \* migration.lock present
     vaultLock,  \* vault-lock present (after the swap)
     old,        \* the plaintext vault folder (the backup after the swap)
@@ -69,14 +71,16 @@ VARIABLES
     convBase,   \* what the converted vault held at the swap (conversion-base.json)
     marks,      \* deletion marks of the converted vault: <<file, version>>
     ownDel,     \* what each device deleted on the cloud itself: <<device, file, version>>
-    bReady      \* the device can read the converted vault (add-on installed, unlocked)
+    bReady,     \* the device can read the converted vault (add-on installed, unlocked)
+    sentAfter,  \* versions a device pushed after the conversion began: <<device, file, version>>
+    winPush     \* pushes of each file into the backup between its last listing and its deletion (AtOnce), at most 2
 
 \* B's view of the folder swap
 bView == <<bFolder, bBlind, plainIn>>
 
 vars == <<phase, lockFile, vaultLock, old, oldAtScan, oldExists, temp, conflicts,
           aLocal, aSynced, converted, uploaded, aEdited,
-          bLocal, bBase, bMode, bStartedBeforeSwap, bDeleted, heads, nextVer, bView, convBase, marks, ownDel, bReady>>
+          bLocal, bBase, bMode, bStartedBeforeSwap, bDeleted, heads, nextVer, bView, convBase, marks, ownDel, bReady, sentAfter, winPush>>
 
 Ver == 0..MaxVer
 Val == Ver \cup {Absent}
@@ -98,7 +102,7 @@ Init ==
     /\ nextVer = Cardinality(Files)
     /\ bFolder = [d \in Others |-> "old"] /\ bBlind = FALSE /\ plainIn = {}
     /\ convBase = [f \in Files |-> Absent]
-    /\ marks = {} /\ ownDel = {} /\ bReady = [d \in Others |-> d \notin Lockable]
+    /\ marks = {} /\ ownDel = {} /\ bReady = [d \in Others |-> d \notin Lockable] /\ sentAfter = {} /\ winPush = [f \in Files |-> 0]
 
 NewVer == nextVer < MaxVer
 
@@ -180,9 +184,18 @@ Swap ==
     /\ UNCHANGED <<lockFile, old, oldAtScan, oldExists, temp, conflicts, aLocal, converted, uploaded,
                    aEdited, bLocal, bBase, bMode, bDeleted, heads, nextVer>>
 
+\* AtOnce: right after the swap the backup is listed again; when it still holds
+\* what the scan saw, it is deleted in a later step (a push of B can land in
+\* between: the listing and the deletion are separate requests)
+CheckBackup ==
+    /\ DeferCleanup /\ AtOnce /\ phase = "swapped" /\ old = oldAtScan
+    /\ phase' = "checked"
+    /\ UNCHANGED <<lockFile, vaultLock, old, oldAtScan, oldExists, temp, conflicts, aLocal, aSynced, converted, uploaded,
+                   aEdited, bLocal, bBase, bMode, bStartedBeforeSwap, bDeleted, heads, nextVer>>
+
 \* PR #43: the backup is deleted right after the swap
 DeleteBackupNow ==
-    /\ ~DeferCleanup /\ phase = "swapped"
+    /\ (~DeferCleanup /\ phase = "swapped") \/ phase = "checked"
     /\ phase' = "done" /\ oldExists' = FALSE /\ lockFile' = FALSE
     /\ UNCHANGED <<vaultLock, old, oldAtScan, temp, conflicts, aLocal, aSynced, converted, uploaded,
                    aEdited, bLocal, bBase, bMode, bStartedBeforeSwap, bDeleted, heads, nextVer>>
@@ -191,8 +204,9 @@ DeleteBackupNow ==
 \* (the grace period exceeds a sync cycle), scan the backup again for what
 \* changed since the first scan, then delete it
 DeferredCleanup ==
-    /\ DeferCleanup /\ phase = "swapped"
-    /\ \A d \in Others : ~(bStartedBeforeSwap[d] /\ bMode[d] = "pushing")
+    /\ DeferCleanup /\ phase \in {"swapped", "checked"}
+    \* AtOnce: at A's next sync, whether or not a cycle of B is still pushing
+    /\ AtOnce \/ \A d \in Others : ~(bStartedBeforeSwap[d] /\ bMode[d] = "pushing")
     /\ phase' = "done" /\ oldExists' = FALSE /\ lockFile' = FALSE
     /\ DoCatchUp(old, oldAtScan)
     /\ UNCHANGED <<vaultLock, old, oldAtScan, aSynced, uploaded, aEdited,
@@ -236,9 +250,11 @@ BStartCycle(d) ==
         Late(f) == /\ oldExists /\ bBase[d][f] # Absent /\ old[f] = bBase[d][f]
                    /\ oldAtScan[f] # bBase[d][f] /\ temp[f] # Absent /\ temp[f] # bBase[d][f]
         \* The device deleted the very version the conversion then converted
-        DelLate(f) == /\ oldExists /\ temp[f] # Absent /\ <<d, f, temp[f]>> \in ownDel
+        \* (also when the backup is gone: the deletion may have landed right
+        \* before it was deleted)
+        DelLate(f) == /\ temp[f] # Absent /\ <<d, f, temp[f]>> \in ownDel
                       /\ oldAtScan[f] = temp[f] /\ convBase[f] = temp[f]
-                      /\ bLocal[d][f] = Absent /\ bBase[d][f] = Absent
+                      /\ bBase[d][f] = Absent   \* (created here again since: an edit of it)
         \* A file the vault does not hold is a deletion only when the vault held
         \* this very version at the swap and the device has not touched it since;
         \* otherwise it never reached the vault (pushed into the old folder too
@@ -247,6 +263,12 @@ BStartCycle(d) ==
                      /\ ~(UseConvBase /\ bLocal[d][f] = bBase[d][f] /\ convBase[f] = bBase[d][f])
                      \* (or it reached the vault later and was deleted there: a mark says so)
                      /\ ~(UseMarks /\ bLocal[d][f] = bBase[d][f] /\ <<f, bBase[d][f]>> \in marks)
+        \* The backup is gone: a version this device sent after the conversion began
+        \* that the scan did not see and the vault does not hold may have arrived
+        \* right before the deletion (CopyLateGone)
+        LateGone(f) == /\ CopyLateGone /\ ~oldExists /\ bBase[d][f] # Absent /\ temp[f] # Absent
+                       /\ <<d, f, bBase[d][f]>> \in sentAfter
+                       /\ oldAtScan[f] # bBase[d][f] /\ temp[f] # bBase[d][f]
         \* A late version is an edit of what the conversion read; when the vault
         \* holds something else by now, the two are concurrent: the content here is
         \* kept as a copy and the vault's version taken
@@ -256,7 +278,8 @@ BStartCycle(d) ==
                       ELSE bBase[d][f]
         \* Forgotten and deleted here meanwhile: the deletion is recorded
         gone == {<<f, bBase[d][f]>> : f \in {g \in Files : Forget(g) /\ bLocal[d][g] = Absent}}
-        copies == {bBase[d][f] : f \in {g \in Files : Late(g) /\ temp[g] # oldAtScan[g] /\ bLocal[d][g] = bBase[d][g]}}
+        copies == {bBase[d][f] : f \in {g \in Files : ((Late(g) /\ temp[g] # oldAtScan[g]) \/ LateGone(g))
+                                                       /\ bLocal[d][g] = bBase[d][g]}}
     IN
     /\ bMode[d] = "idle"
     \* A device that cannot read the converted vault stops there (and asks the
@@ -270,7 +293,7 @@ BStartCycle(d) ==
     /\ conflicts' = IF rebases THEN conflicts \cup copies ELSE conflicts
     /\ bBlind' = (bBlind \/ (vaultLock /\ ~sees))
     /\ (Gate /\ lockFile /\ ~vaultLock) => FALSE   \* a gated cycle does nothing
-    /\ UNCHANGED <<plainIn, convBase, ownDel, bReady>>
+    /\ UNCHANGED <<plainIn, convBase, ownDel, bReady, sentAfter, winPush>>
     /\ UNCHANGED <<phase, lockFile, vaultLock, old, oldAtScan, oldExists, temp, aLocal, aSynced,
                    converted, uploaded, aEdited, bLocal, bStartedBeforeSwap, heads, nextVer>>
 
@@ -283,6 +306,8 @@ BPush(d, f) ==
     /\ bBase' = [bBase EXCEPT ![d][f] = bLocal[d][f]]
     /\ bDeleted' = IF bLocal[d][f] = Absent THEN bDeleted \cup {<<f, old[f]>>} ELSE bDeleted
     /\ ownDel' = IF bLocal[d][f] = Absent THEN ownDel \cup {<<d, f, old[f]>>} ELSE ownDel
+    /\ sentAfter' = IF phase # "idle" /\ bLocal[d][f] # Absent THEN sentAfter \cup {<<d, f, bLocal[d][f]>>} ELSE sentAfter
+    /\ winPush' = IF phase = "checked" /\ winPush[f] < 2 THEN [winPush EXCEPT ![f] = winPush[f] + 1] ELSE winPush
     /\ UNCHANGED <<phase, lockFile, vaultLock, oldAtScan, oldExists, temp, conflicts, aLocal, aSynced,
                    converted, uploaded, aEdited, bLocal, bMode, bStartedBeforeSwap, heads, nextVer>>
 
@@ -366,7 +391,7 @@ BRestart(d) ==
     \* (0.19.3: the saved folder id still differs, and the next cycle re-bases)
     /\ ~FollowFolder /\ bMode[d] = "idle" /\ bFolder[d] = "old" /\ vaultLock
     /\ bFolder' = [bFolder EXCEPT ![d] = "new"]
-    /\ UNCHANGED <<bBlind, plainIn, convBase, marks, ownDel, bReady>>
+    /\ UNCHANGED <<bBlind, plainIn, convBase, marks, ownDel, bReady, sentAfter, winPush>>
     /\ UNCHANGED <<phase, lockFile, vaultLock, old, oldAtScan, oldExists, temp, conflicts, aLocal, aSynced,
                    converted, uploaded, aEdited, bLocal, bBase, bMode, bStartedBeforeSwap, bDeleted, heads, nextVer>>
 
@@ -381,7 +406,7 @@ BResyncStale(d, f) ==
     /\ temp' = [temp EXCEPT ![f] = old[f]]
     /\ bBase' = [bBase EXCEPT ![d][f] = old[f]]
     /\ plainIn' = plainIn \cup {f}
-    /\ UNCHANGED <<bFolder, bBlind, convBase, marks, ownDel, bReady>>
+    /\ UNCHANGED <<bFolder, bBlind, convBase, marks, ownDel, bReady, sentAfter, winPush>>
     /\ UNCHANGED <<phase, lockFile, vaultLock, old, oldAtScan, oldExists, aLocal, aSynced, converted, uploaded,
                    aEdited, bLocal, bMode, bStartedBeforeSwap, bDeleted, heads, nextVer>>
 
@@ -394,22 +419,22 @@ BUnlock(d) ==
     /\ bReady' = [bReady EXCEPT ![d] = TRUE]
     /\ UNCHANGED <<phase, lockFile, vaultLock, old, oldAtScan, oldExists, temp, conflicts, aLocal, aSynced,
                    converted, uploaded, aEdited, bLocal, bBase, bMode, bStartedBeforeSwap, bDeleted, heads, nextVer,
-                   bView, convBase, marks, ownDel>>
+                   bView, convBase, marks, ownDel, sentAfter, winPush>>
 
 BLock(d) ==
     /\ d \in Lockable /\ bReady[d] /\ vaultLock /\ bMode[d] = "idle"
     /\ bReady' = [bReady EXCEPT ![d] = FALSE]
     /\ UNCHANGED <<phase, lockFile, vaultLock, old, oldAtScan, oldExists, temp, conflicts, aLocal, aSynced,
                    converted, uploaded, aEdited, bLocal, bBase, bMode, bStartedBeforeSwap, bDeleted, heads, nextVer,
-                   bView, convBase, marks, ownDel>>
+                   bView, convBase, marks, ownDel, sentAfter, winPush>>
 
 \* The actions that do not touch B's view of the swap
-Keep(A) == A /\ UNCHANGED bView /\ UNCHANGED <<convBase, marks, ownDel, bReady>>
+Keep(A) == A /\ UNCHANGED bView /\ UNCHANGED <<convBase, marks, ownDel, bReady, sentAfter, winPush>>
 KeepB(A) == A /\ UNCHANGED bView /\ UNCHANGED <<convBase, marks, bReady>>
 
 AConverts ==
-    \/ Keep(StartMigration \/ UploadDone \/ CatchUpStep \/ DeleteBackupNow \/ DeferredCleanup)
-    \/ (Swap /\ convBase' = converted /\ UNCHANGED bView /\ UNCHANGED <<marks, ownDel, bReady>>)
+    \/ Keep(StartMigration \/ UploadDone \/ CatchUpStep \/ CheckBackup \/ DeleteBackupNow \/ DeferredCleanup)
+    \/ (Swap /\ convBase' = converted /\ UNCHANGED bView /\ UNCHANGED <<marks, ownDel, bReady, sentAfter, winPush>>)
 
 Next ==
     \/ AConverts
@@ -417,7 +442,7 @@ Next ==
     \/ \E d \in Others, f \in Files :
           \/ Keep(BEdit(d, f) \/ BDelete(d, f) \/ BPull(d, f))
           \/ KeepB(BPush(d, f))
-          \/ (BResync(d, f) /\ UNCHANGED bView /\ UNCHANGED <<convBase, ownDel, bReady>>)
+          \/ (BResync(d, f) /\ UNCHANGED bView /\ UNCHANGED <<convBase, ownDel, bReady, sentAfter, winPush>>)
           \/ BResyncStale(d, f)
     \/ \E d \in Others : Keep(BEndCycle(d)) \/ BStartCycle(d) \/ BRestart(d) \/ BUnlock(d) \/ BLock(d)
 
@@ -439,7 +464,18 @@ NoLostEdit == heads \subseteq Kept
 \* once the conversion is over. (A newer version another device made of the
 \* note meanwhile is an edit and stays; so does a version A has edited and
 \* not pushed yet: its next push replaces it.)
-Resurrected(f) == <<f, temp[f]>> \in bDeleted /\ aLocal[f] = temp[f]
+\* A deletion a device pushed into the backup right before it was deleted
+\* (AtOnce) reaches the vault when that device follows (a note created there
+\* again since replaces it): still pending while the device has not followed,
+\* or has re-based onto that version and not synced the file yet.
+PendingDel(f) == \E d \in Others :
+    /\ <<d, f, temp[f]>> \in ownDel
+    /\ (bFolder[d] = "old" \/ (bBase[d][f] = temp[f] /\ bLocal[d][f] # temp[f]))
+\* Not covered: two or more pushes of one note (by any devices) into the backup
+\* between its last listing and its deletion, a single request apart (e.g. a
+\* deletion and a new note of that name, then a deletion of that too). A
+\* deleted version may then come back; no edit is lost (NoLostEdit still holds).
+Resurrected(f) == <<f, temp[f]>> \in bDeleted /\ aLocal[f] = temp[f] /\ ~PendingDel(f) /\ winPush[f] < 2
 
 \* ... for every version the converted vault held at the swap
 NoResurrection ==

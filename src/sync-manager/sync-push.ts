@@ -22,7 +22,7 @@ import {
     hashContent,
     noteVacatedFolder,
 } from "./file-utils";
-import { loadCommunication, saveIndex, saveLocalIndex, releaseLockAfterPush, findForeignLock, renameLocal, confirmMissingForDeletion, clearDeleteIntent, hasDeleteIntent, noteDeleteIntent, takeUnsyncedRename, peekUnsyncedRename, takeReplacedNote } from "./state";
+import { loadCommunication, saveIndex, saveLocalIndex, releaseLockAfterPush, findForeignLock, renameLocal, confirmMissingForDeletion, clearDeleteIntent, hasDeleteIntent, noteDeleteIntent, takeUnsyncedRename, peekUnsyncedRename, takeReplacedNote, noteVanishedUpload } from "./state";
 import { pullFileSafely } from "./merge";
 import { isMergeableText, recoverOverwrittenVersion, watchLateLanding } from "./overwrite-recovery";
 import { watchLateDuplicate } from "./merge";
@@ -392,6 +392,7 @@ export async function reconcileVanishedAfterUpload(
     ctx.index[path] = entry;
     ctx.localIndex[path] = { ...entry };
     ctx.dirtyPaths.set(path, Date.now());
+    if (entry.fileId) noteVanishedUpload(ctx, path, entry.fileId);
     // Not marked as a deletion: the vault event of a rename made during the upload may
     // still be on its way. Deleting at once (before the event) and creating the note
     // anew under its new name left two copies once another device had edited it. The
@@ -400,8 +401,19 @@ export async function reconcileVanishedAfterUpload(
     return true;
 }
 
+/**
+ * What a merge result we upload was made from: our version, and the cloud version it
+ * was merged with. The latter is the link to what that version took in itself: known
+ * only later (its device's index upload can come after our merge), it was missed, and
+ * a device repairing a version replaced earlier saved a conflict copy of lines since
+ * edited by its author.
+ */
+function mergeOrigins(ours: string, remote: string | undefined): string[] {
+    return [...new Set([ours, remote].filter((h): h is string => !!h).map((h) => h.toLowerCase()))];
+}
+
 /** Upload compressed index + raw backup */
-async function uploadRemoteIndex(ctx: SyncContext): Promise<void> {
+async function uploadRemoteIndex(ctx: SyncContext, againIfReplaced = true): Promise<void> {
     await saveIndex(ctx);
     try {
         // Merge with entries other devices wrote since our last pull (no last-writer-wins loss)
@@ -434,9 +446,19 @@ async function uploadRemoteIndex(ctx: SyncContext): Promise<void> {
 
         clearIndexUploadOwed(ctx);
         // The backup and the check are independent of each other: side by side
-        await Promise.all([uploadRaw(), checkIndexOverwrite(ctx, uploadedIndex)]);
+        const [, replacedOther] = await Promise.all([uploadRaw(), checkIndexOverwrite(ctx, uploadedIndex)]);
         await saveIndex(ctx);
         await ctx.log(`[Smart Push] Index uploaded. Hash: ${uploadedIndex.hash}`, "info");
+        // Ours replaced another device's index: the merge records it carried (which
+        // versions a merge or repair took in) are learned now, and were missing from the
+        // shared index until our next sync. A device repairing a replaced version
+        // meanwhile did not see it merged in, and saved a conflict copy. Once only.
+        if (replacedOther && againIfReplaced) {
+            await uploadRemoteIndex(ctx, false);
+            // Their file changes are not pulled here yet: upload again after the next pull
+            markIndexUploadOwed(ctx);
+            await saveIndex(ctx);
+        }
     } catch (e) {
         markIndexUploadOwed(ctx);
         await saveIndex(ctx).catch(() => {});
@@ -1484,7 +1506,7 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                                             // The version our merge was made from (see the plain push)
                                             const mergedFromHash = ctx.localIndex[file.path]?.mergedFrom;
                                             const mergedEntry = {
-                                                ...(mergedFromHash ? { includes: [mergedFromHash] } : {}),
+                                                ...(mergedFromHash ? { includes: mergeOrigins(mergedFromHash, previousAncestorHash) } : {}),
                                                 fileId: mergedUploaded.id,
                                                 mtime: mergedStat?.mtime || Date.now(),
                                                 size: mergedUploaded.size,
@@ -1587,7 +1609,7 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                     // The version our merge was made from (the index upload adds those the
                     // merged remote version carried)
                     const mergedFrom = ctx.localIndex[file.path]?.mergedFrom;
-                    const includes = mergedFrom ? [mergedFrom] : [];
+                    const includes = mergedFrom ? mergeOrigins(mergedFrom, previousAncestorHash) : [];
                     const entry = {
                         fileId: uploaded.id,
                         mtime: file.mtime,

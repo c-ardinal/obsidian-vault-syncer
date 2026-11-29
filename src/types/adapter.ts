@@ -271,6 +271,8 @@ export interface CloudAdapter {
 
     // === History (only when capabilities.revisions) ===
     /**
+     * Oldest first, in the order the cloud stored them (a revision's modified
+     * time is the one its uploader sent, so it does not give that order).
      * @param fileId When known, identifies the file directly. A by-path lookup
      *   fails once another device renamed the file, which made merges miss
      *   their base revision and fall back to a conflict copy.

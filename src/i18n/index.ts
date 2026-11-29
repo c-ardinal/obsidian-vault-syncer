@@ -441,7 +441,7 @@ export const en: Record<string, string> = {
     addonErrorWrite: "The add-on could not be saved. Check storage space and try again.",
     noticeAddonRequired: "⚠️ Vault Syncer: This vault uses an add-on that is not installed on this device. Install it from Settings → Add-ons. Sync paused.",
     noticeVaultConverting: "⚠️ Vault Syncer: Another device is setting up an add-on for this vault. Sync is paused until it finishes.",
-    noticeBackupKept: "ℹ️ Vault Syncer: Other devices sync this vault, so the old folder from before the conversion stays on the cloud for about an hour to take in their late changes. It is deleted automatically at a sync after that.",
+    noticeBackupKept: "ℹ️ Vault Syncer: Another device sent changes while the vault was being converted, so the old folder from before the conversion stays on the cloud for now. The next sync takes those changes in and deletes it automatically.",
     noticeBackupDeleted: "✅ Vault Syncer: The old folder from before the conversion was deleted from the cloud.",
 
     // Transfer Status

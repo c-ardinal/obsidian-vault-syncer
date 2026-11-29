@@ -30,6 +30,7 @@ import { SecureStorage } from "../services/secure-storage";
 import {
     type SyncTrigger,
     shouldShowNotification,
+    TRIGGER_PRIORITY,
     PROGRESS_NOTICE_KEYS,
     CONFLICT_NOTICE_KEYS,
 } from "./notification-matrix";
@@ -287,6 +288,17 @@ export class SyncManager {
 
     private vaultLockedNotified = false;
     private vaultConvertingNotified = false;
+
+    /**
+     * A request is in its checks before the sync itself (vault-lock, conversion
+     * of the vault, the old folder's cleanup). The sync has its own single
+     * flight, but these checks run before it: every trigger that came meanwhile
+     * ran them side by side, and each one that found the converted vault showed
+     * the notice and opened the dialog again.
+     */
+    private requestChecks: Promise<boolean> | null = null;
+    /** The one request that waits for those checks (later ones merge into it) */
+    private requestAfterChecks: { trigger: SyncTrigger; scanVault: boolean; done: Promise<void> } | null = null;
 
     private syncRequestedWhileSyncing: boolean = false;
     private nextSyncParams: { trigger: SyncTrigger; scanVault: boolean } | null = null;
@@ -697,12 +709,77 @@ export class SyncManager {
             await this.log(`Sync request (${trigger}) skipped: Migration in progress.`, "warn");
             return;
         }
+        if (this.requestChecks !== null) {
+            // A restarted request keeps its count: it only waits its turn
+            if (restarts > 0) {
+                while (this.requestChecks !== null) await this.requestChecks.catch(() => false);
+                return this.requestSmartSync(trigger, scanVault, restarts);
+            }
+            return this.queueAfterChecks(trigger, scanVault);
+        }
+        // (set before the first await: a request that comes meanwhile sees it)
+        const checks = this.checkBeforeSync(trigger, restarts);
+        this.requestChecks = checks;
+        let proceed: boolean;
+        try {
+            proceed = await checks;
+        } finally {
+            if (this.requestChecks === checks) this.requestChecks = null;
+        }
+        if (!proceed) return;
+        try {
+            const result = await _requestSmartSync(this as unknown as SyncContext, scanVault);
+            // Late versions it took are on the cloud now: the cleanup can finish
+            if (this.migrationService.cleanupWaitsForSync) await this.migrationService.finishBackupCleanup();
+            return result;
+        } catch (e) {
+            if (e instanceof VaultFolderSwapError) return this.waitForFolderSwap(trigger);
+            if (!isVaultFolderRestart(e) || restarts >= 2) throw e;
+            // Another device replaced the vault folder (a conversion): start over
+            // from the checks above, which now read the new folder
+            await this.baseAdapter.getVaultRootId?.();
+            return this.requestSmartSync(trigger, scanVault, restarts + 1);
+        }
+    }
+
+    /**
+     * A request that came while another one runs its checks waits for them,
+     * then runs its own (which finds what the first one set: the vault-lock
+     * found, the notice shown). Requests that come meanwhile merge into it:
+     * the strongest trigger and any wish for a vault scan are kept.
+     */
+    private queueAfterChecks(trigger: SyncTrigger, scanVault: boolean): Promise<void> {
+        const queued = this.requestAfterChecks;
+        if (queued) {
+            if ((TRIGGER_PRIORITY[trigger] ?? 0) > (TRIGGER_PRIORITY[queued.trigger] ?? 0)) queued.trigger = trigger;
+            queued.scanVault = queued.scanVault || scanVault;
+            return queued.done;
+        }
+        const entry = { trigger, scanVault, done: Promise.resolve() };
+        this.requestAfterChecks = entry;
+        entry.done = (async () => {
+            while (this.requestChecks !== null) await this.requestChecks.catch(() => false);
+            if (this.requestAfterChecks === entry) this.requestAfterChecks = null;
+            return this.requestSmartSync(entry.trigger, entry.scanVault);
+        })();
+        return entry.done;
+    }
+
+    /**
+     * What runs before the sync: an interrupted folder swap, the vault-lock and
+     * another device's conversion, a locked vault, the held first sync and the
+     * old folder's cleanup after a conversion. False: no sync this time.
+     */
+    private async checkBeforeSync(trigger: SyncTrigger, restarts: number): Promise<boolean> {
         try {
             await this.migrationService.recoverInterruptedSwap();
         } catch (e) {
-            if (e instanceof VaultFolderSwapError) return this.waitForFolderSwap(trigger);
+            if (e instanceof VaultFolderSwapError) {
+                await this.waitForFolderSwap(trigger);
+                return false;
+            }
             await this.log(`[Migration] Could not check for an interrupted folder swap (retried at the next sync): ${String(e)}`, "warn");
-            return;
+            return false;
         }
         // A restarted request must read the lock of the new folder
         if (restarts > 0) vaultLockClear.delete(this);
@@ -728,7 +805,7 @@ export class SyncManager {
                     if (hasRemoteLock) await this.log("The vault folder was replaced by a converted one.", "system");
                 }
                 if (!hasRemoteLock) vaultLockClear.add(this);
-                if (!hasRemoteLock && (await this.otherDeviceConvertingVault(trigger, migrationLock))) return;
+                if (!hasRemoteLock && (await this.otherDeviceConvertingVault(trigger, migrationLock))) return false;
                 if (hasRemoteLock) {
                     await this.log("Remote E2EE detected. Enabling E2EE locally.", "system");
                     this.settings.e2eeEnabled = true;
@@ -747,11 +824,14 @@ export class SyncManager {
                     if (this.e2eeLocked) {
                         await this.log("Sync stopped: this vault was converted on another device.", "warn");
                         this.vaultLockedNotified = true;
-                        return;
+                        return false;
                     }
                 }
             } catch (e) {
-                if (e instanceof VaultFolderSwapError) return this.waitForFolderSwap(trigger);
+                if (e instanceof VaultFolderSwapError) {
+                    await this.waitForFolderSwap(trigger);
+                    return false;
+                }
                 if (this.baseAdapter.isAuthenticated()) {
                     await this.log(
                         `[E2EE Check] Remote E2EE state could not be verified: ${String(e)}. Aborting sync to prevent data corruption.`,
@@ -765,7 +845,7 @@ export class SyncManager {
                         if (notice.suffix === undefined) await this.notify(notice.key);
                         else await this.notify(notice.key, notice.suffix);
                     }
-                    return;
+                    return false;
                 }
                 // Not authenticated — ignore (first API call will fail naturally)
             }
@@ -778,30 +858,18 @@ export class SyncManager {
                 await this.notify(this.cryptoEngine ? "noticeVaultLocked" : "noticeAddonRequired");
                 this.vaultLockedNotified = true;
             }
-            return;
+            return false;
         }
         this.vaultLockedNotified = false;
         this.vaultConvertingNotified = false;
         if (isFirstSyncDeferred(this) && trigger !== "manual-sync" && trigger !== "full-scan") {
             await this.log(`Sync request (${trigger}) skipped: first sync held until a manual sync.`, "debug");
-            return;
+            return false;
         }
         this.currentTrigger = trigger;
-        // After a conversion: the old folder is checked and deleted once its grace time is over
+        // After a conversion that kept the old folder: it is checked and deleted now
         await this.migrationService.finishBackupCleanup();
-        try {
-            const result = await _requestSmartSync(this as unknown as SyncContext, scanVault);
-            // Late versions it took are on the cloud now: the cleanup can finish
-            if (this.migrationService.cleanupWaitsForSync) await this.migrationService.finishBackupCleanup();
-            return result;
-        } catch (e) {
-            if (e instanceof VaultFolderSwapError) return this.waitForFolderSwap(trigger);
-            if (!isVaultFolderRestart(e) || restarts >= 2) throw e;
-            // Another device replaced the vault folder (a conversion): start over
-            // from the checks above, which now read the new folder
-            await this.baseAdapter.getVaultRootId?.();
-            return this.requestSmartSync(trigger, scanVault, restarts + 1);
-        }
+        return true;
     }
 
     private async executeSmartSync(scanVault: boolean): Promise<void> {

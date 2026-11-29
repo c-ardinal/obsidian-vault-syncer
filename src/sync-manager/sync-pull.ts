@@ -42,7 +42,7 @@ import {
     clearDeleteIntent,
     markDeleted,
 } from "./state";
-import { noteKeptCopy, pullFileSafely, takePullLockSkip } from "./merge";
+import { noteKeptCopy, pullFileSafely, takePullLockSkip, waitForVanishEvent, yieldNameToIncoming } from "./merge";
 import { TransferPriority } from "./transfer-types";
 import { formatSize } from "../utils/format";
 import { basename, dirname } from "../utils/path";
@@ -1882,30 +1882,8 @@ async function processChangePage(
             // rename of the cloud's note onto it was put off, and the note was then
             // downloaded under the freed name next to its old one.
             const heldByMove = ctx.index[cloudFile.path];
-            if (
-                heldByMove?.pendingMove &&
-                heldByMove.fileId &&
-                heldByMove.fileId !== cloudFile.id &&
-                (await ctx.vault.exists(cloudFile.path))
-            ) {
-                // We moved another note to this name here (not pushed yet) while a
-                // different note took the name in the cloud. Treating that note as an
-                // edit of ours turned ours into a conflict copy and lost its move.
-                // Give our note a free name; the push then moves it there.
-                const alt = await freeCollisionPath(ctx, cloudFile.path);
-                try {
-                    await renameLocal(ctx, cloudFile.path, alt);
-                    moveIndexEntry(ctx, cloudFile.path, alt);
-                    ctx.dirtyPaths.set(alt, ctx.dirtyPaths.get(alt) ?? Date.now());
-                    localIdToPath.set(heldByMove.fileId, alt);
-                    await ctx.log(
-                        `[Changes API] ${cloudFile.path} is now another note in the cloud. Moved the note renamed here to ${alt}.`,
-                        "warn",
-                    );
-                } catch (e) {
-                    await ctx.log(`[Changes API] Could not move ${cloudFile.path} to ${alt}: ${String(e)}`, "warn");
-                }
-            }
+            const yieldedTo = await yieldNameToIncoming(ctx, cloudFile.path, cloudFile.id, "Changes API");
+            if (yieldedTo && heldByMove?.fileId) localIdToPath.set(heldByMove.fileId, yieldedTo);
 
             // Remote rename of a file we know under another path
             if (localIdToPath.has(cloudFile.id)) {
@@ -2097,6 +2075,16 @@ async function processChangePage(
                                     "noticeFileRenamed",
                                     `${basename(oldPath)} -> ${basename(newPath)}`,
                                 );
+                            } else if (heldForLateEvent(ctx.index[oldPath]) && (await waitForVanishEvent(ctx, oldPath))) {
+                                // Moved or renamed here a moment ago (its folder too), the event
+                                // still on its way: dropping the entry now made the event find no
+                                // synced file, and the moved note went up as a second copy.
+                                // Followed later (retrySkippedRenames), once that is settled.
+                                // Only for a note as last synced: an entry of our own upload wins
+                                // over the cloud's name in our next index upload, which would undo
+                                // the rename for every device syncing from it meanwhile.
+                                skippedRenamesOf(ctx).set(cloudFile.id, newPath);
+                                continue;
                             } else {
                                 await ctx.log(
                                     `[Changes API] Remote Rename: Source ${oldPath} missing locally. Skipping rename.`,
@@ -2478,6 +2466,10 @@ function skippedRenamesOf(ctx: SyncContext): Map<string, string> {
 }
 
 /** Follow remote renames skipped earlier once their new name is free here */
+function heldForLateEvent(entry: LocalFileIndex[string] | undefined): boolean {
+    return !!entry && entry.lastAction !== "push" && entry.lastAction !== "merge" && !entry.forcePush && !entry.pendingMove;
+}
+
 async function retrySkippedRenames(ctx: SyncContext): Promise<void> {
     const m = skippedRenames.get(ctx);
     if (!m || m.size === 0) return;
@@ -2485,6 +2477,22 @@ async function retrySkippedRenames(ctx: SyncContext): Promise<void> {
         const oldPath = Object.entries(ctx.index).find(([, e]) => e.fileId === id)?.[0];
         if (!oldPath || oldPath === target || ctx.index[oldPath].pendingMove) {
             m.delete(id);
+            continue;
+        }
+        if (!ctx.dirtyPaths.has(oldPath) && !(await ctx.vault.exists(oldPath))) {
+            // Put off because the note was missing here (see the Changes API rename):
+            // still no event after the wait, so it was not moved here. As for a rename
+            // whose source is gone, the note comes back under the cloud's name.
+            if (await waitForVanishEvent(ctx, oldPath)) continue;
+            const meta = await ctx.adapter.getFileMetadataById(id, target).catch(() => undefined);
+            if (meta === undefined) continue; // unknown now: try again later
+            m.delete(id);
+            delete ctx.index[oldPath];
+            delete ctx.localIndex[oldPath];
+            await ctx.log(`[Changes API] Remote Rename: Source ${oldPath} missing locally. Skipping rename.`, "warn");
+            if (meta) {
+                pendingPullsOf(ctx).set(id, { file: { id: meta.id, path: meta.path, hash: meta.hash, size: meta.size, mtime: meta.mtime }, attempts: 0 });
+            }
             continue;
         }
         if (ctx.dirtyPaths.has(oldPath) || (await ctx.vault.exists(target)) || !(await ctx.vault.exists(oldPath))) continue;
