@@ -322,11 +322,11 @@ const indexMergedFrom = new CtxState<string>("indexMergedFrom", "Hash of the clo
  * before ours is not the one we merged with, upload again on the next sync (by
  * then the pull has brought their changes into our index).
  */
-export async function checkIndexOverwrite(ctx: SyncContext, uploaded: { id: string; hash?: string }): Promise<void> {
+export async function checkIndexOverwrite(ctx: SyncContext, uploaded: { id: string; hash?: string }): Promise<boolean> {
     const mergedFrom = indexMergedFrom.get(ctx);
     indexMergedFrom.delete(ctx);
-    if (mergedFrom === undefined || !uploaded.hash || !capabilitiesOf(ctx.adapter).revisions) return;
-    if (!ctx.adapter.listRevisions) return;
+    if (mergedFrom === undefined || !uploaded.hash || !capabilitiesOf(ctx.adapter).revisions) return false;
+    if (!ctx.adapter.listRevisions) return false;
     try {
         // In the order the cloud stored them (Drive lists revisions oldest first). Not
         // by modified time: that is the time the uploader sent, and an upload held up
@@ -334,9 +334,9 @@ export async function checkIndexOverwrite(ctx: SyncContext, uploaded: { id: stri
         // before it, which then looked like it came after ours and was missed.
         const revisions = await ctx.adapter.listRevisions(ctx.pluginDataPath, uploaded.id);
         const ours = revisions.map((r) => r.hash?.toLowerCase()).lastIndexOf(uploaded.hash.toLowerCase());
-        if (ours < 0) return;
+        if (ours < 0) return false;
         const before = ours > 0 ? revisions[ours - 1].hash?.toLowerCase() : "";
-        if (before === undefined || before === mergedFrom) return;
+        if (before === undefined || before === mergedFrom) return false;
         markIndexUploadOwed(ctx);
         await ctx.log("[Index] Another device uploaded the index at the same time. Uploading ours again next sync.", "info");
         // Ours replaced theirs: files only their index listed (a file it pushed that we
@@ -346,8 +346,10 @@ export async function checkIndexOverwrite(ctx: SyncContext, uploaded: { id: stri
             const bytes = await ctx.adapter.getRevisionContent(ctx.pluginDataPath, revisions[ours - 1].id, uploaded.id);
             await owePullsFromIndex(ctx, (await parseRemoteIndexBytes(ctx, bytes)).index);
         }
+        return true;
     } catch {
         // History unavailable: nothing to check against
+        return false;
     }
 }
 

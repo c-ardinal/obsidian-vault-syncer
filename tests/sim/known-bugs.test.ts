@@ -1119,6 +1119,48 @@ const FIXED_REGRESSIONS: Case[] = [
         config: { seed: 3216, ...CLEAN },
         expect: [],
     },
+    {
+        title: "chaos: a deletion not pushed yet is not lost when another device's note takes the name",
+        symptom:
+            "A note renamed and then deleted here stayed in the cloud under its old name for good, missing on every device, once another device created a note under the name",
+        config: { seed: 2137, ...CHAOS },
+        expect: [],
+    },
+    {
+        title: "chaos: a note created under another letter case of a note deleted during its first upload gets the new name in the cloud",
+        symptom:
+            "On macOS/Windows the new note was uploaded into the deleted note's cloud file under the OLD letter case, and the device listed it under the new one for good",
+        config: { seed: 2380, ...CHAOS },
+        expect: [],
+    },
+    {
+        title: "e2ee + large files: a repaired note tells the shared index which replaced version it merged in",
+        symptom:
+            "A device merged another device's repair before that device's next index upload, repaired the same replaced version again and saved a conflict copy of lines its author had since edited",
+        config: { seed: 2248, ...LARGE, e2ee: true },
+        expect: [],
+    },
+    {
+        title: "chaos: a note moved here onto a name another device's note took is kept under a free name (index pull)",
+        symptom:
+            "Two devices moved different notes to the same name; the one not pushed yet became a conflict copy here and stayed in the cloud under its old name, missing on this device",
+        config: { seed: 3019, ...CHAOS },
+        expect: [],
+    },
+    {
+        title: "drive folders: a merge on top of our lost upload says it took that upload in",
+        symptom:
+            "Our upload's response was lost and another device's upload replaced it; that device later repaired the replaced version again on top of our merge and saved a conflict copy of the lines we had edited since",
+        config: { seed: 2033, ...FOLDERS, driveServer: true },
+        expect: [],
+    },
+    {
+        title: "instant events: an index upload that replaced another device's at the same time puts its merge records back at once",
+        symptom:
+            "Two devices uploaded the shared index at once; until the next sync it lacked which versions a merge had taken in, and a third device repairing a replaced version saved a conflict copy",
+        config: { seed: 2299, maxEventDelayMs: 0, network: NET },
+        expect: [],
+    },
 ];
 
 function configOf(c: Case, name: string): SimConfig {

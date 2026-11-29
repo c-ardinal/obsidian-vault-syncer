@@ -34,7 +34,7 @@ import {
     clearDeleteIntent,
     markDeleted,
 } from "./state";
-import { noteKeptCopy, pullFileSafely, takePullLockSkip } from "./merge";
+import { noteKeptCopy, pullFileSafely, takePullLockSkip, yieldNameToIncoming } from "./merge";
 import { TransferPriority } from "./transfer-types";
 import { formatSize } from "../utils/format";
 import { basename, dirname } from "../utils/path";
@@ -1858,30 +1858,8 @@ async function processChangePage(
             // rename of the cloud's note onto it was put off, and the note was then
             // downloaded under the freed name next to its old one.
             const heldByMove = ctx.index[cloudFile.path];
-            if (
-                heldByMove?.pendingMove &&
-                heldByMove.fileId &&
-                heldByMove.fileId !== cloudFile.id &&
-                (await ctx.vault.exists(cloudFile.path))
-            ) {
-                // We moved another note to this name here (not pushed yet) while a
-                // different note took the name in the cloud. Treating that note as an
-                // edit of ours turned ours into a conflict copy and lost its move.
-                // Give our note a free name; the push then moves it there.
-                const alt = await freeCollisionPath(ctx, cloudFile.path);
-                try {
-                    await renameLocal(ctx, cloudFile.path, alt);
-                    moveIndexEntry(ctx, cloudFile.path, alt);
-                    ctx.dirtyPaths.set(alt, ctx.dirtyPaths.get(alt) ?? Date.now());
-                    localIdToPath.set(heldByMove.fileId, alt);
-                    await ctx.log(
-                        `[Changes API] ${cloudFile.path} is now another note in the cloud. Moved the note renamed here to ${alt}.`,
-                        "warn",
-                    );
-                } catch (e) {
-                    await ctx.log(`[Changes API] Could not move ${cloudFile.path} to ${alt}: ${String(e)}`, "warn");
-                }
-            }
+            const yieldedTo = await yieldNameToIncoming(ctx, cloudFile.path, cloudFile.id, "Changes API");
+            if (yieldedTo && heldByMove?.fileId) localIdToPath.set(heldByMove.fileId, yieldedTo);
 
             // Remote rename of a file we know under another path
             if (localIdToPath.has(cloudFile.id)) {

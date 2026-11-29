@@ -374,6 +374,29 @@ async function pullFileSafelyClaimed(
             return false;
         }
     }
+    // A note moved here onto this name (not pushed yet) while another cloud file took it
+    if (fileId && !isRemoteDeleted) await yieldNameToIncoming(ctx, item.path, fileId, logPrefix);
+    // Another cloud file now has this name, and the user deleted the note listed here
+    // under it (the deletion not pushed yet). Pulled now, the new file's entry replaced
+    // the deleted note's: its deletion was lost and it stayed in the cloud for good.
+    // Pushed first, the deletion goes out by the old id; the retry pulls the new file.
+    const replacedEntry = ctx.index[item.path];
+    if (
+        fileId &&
+        !isRemoteDeleted &&
+        replacedEntry?.fileId &&
+        replacedEntry.fileId !== fileId &&
+        (hasDeleteIntent(ctx, item.path) || ctx.dirtyPaths.has(item.path)) &&
+        !(await ctx.vault.exists(item.path))
+    ) {
+        release?.();
+        ctx.dirtyPaths.set(item.path, ctx.dirtyPaths.get(item.path) ?? Date.now());
+        await ctx.log(
+            `[${logPrefix}] ${item.path} is now another cloud file, and the note deleted here under that name is not deleted in the cloud yet. Pushing the deletion first.`,
+            "info",
+        );
+        return false;
+    }
     // Renamed or moved here, the move not pushed yet (the pull of a pending conflict
     // runs under the new name). The pull writes a fresh index entry: without the move
     // carried over, the cloud file stayed under its old name for good while this
@@ -397,6 +420,34 @@ async function pullFileSafelyClaimed(
     } finally {
         release?.();
     }
+}
+
+/**
+ * We moved another note to this name here (not pushed yet) while a different note took
+ * the name in the cloud. Treating that note as an edit of ours turned ours into a
+ * conflict copy and lost its move: the cloud kept it under its old name, which this
+ * device no longer had. Give our note a free name; the push then moves it there.
+ * Returns that name, or null when the name is not held this way.
+ */
+export async function yieldNameToIncoming(
+    ctx: SyncContext,
+    path: string,
+    incomingId: string,
+    logPrefix: string,
+): Promise<string | null> {
+    const held = ctx.index[path];
+    if (!held?.pendingMove || !held.fileId || held.fileId === incomingId || !(await ctx.vault.exists(path))) return null;
+    const alt = await freeCollisionPath(ctx, path);
+    try {
+        await renameLocal(ctx, path, alt);
+    } catch (e) {
+        await ctx.log(`[${logPrefix}] Could not move ${path} to ${alt}: ${String(e)}`, "warn");
+        return null;
+    }
+    moveIndexEntry(ctx, path, alt);
+    ctx.dirtyPaths.set(alt, ctx.dirtyPaths.get(alt) ?? Date.now());
+    await ctx.log(`[${logPrefix}] ${path} is now another note in the cloud. Moved the note renamed here to ${alt}.`, "warn");
+    return alt;
 }
 
 /**
@@ -1512,6 +1563,11 @@ async function pullFileUnchecked(
                         await ctx.notify("noticeMergingFile", basename(item.path));
 
                         let baseHash = localBase.ancestorHash;
+                        // The version our content is built on, named as merged in by the result.
+                        // Our lost upload, not the older entry: a device whose upload replaced
+                        // it repaired it again on top of our merge (a conflict copy of the lines
+                        // we had edited since).
+                        let builtOn = localBase.hash;
                         const attempted = await attemptedUploadInHistory(ctx, item.path, fileId);
 
                         // The remote version was built directly on the version we pushed
@@ -1544,6 +1600,7 @@ async function pullFileUnchecked(
                             // uploaded over it repairs it (overwrite-recovery), so it is the
                             // common ancestor.
                             baseHash = attempted;
+                            builtOn = attempted;
                             // That upload may itself have replaced another device's version
                             // (we never saw its response, so its overwrite check never ran).
                             if (fileId && isMergeableText(item.path)) {
@@ -1817,7 +1874,7 @@ async function pullFileUnchecked(
                                             hash: mergedHash,
                                             lastAction: "merge" as const,
                                             ancestorHash: remoteGotHash,
-                                            ...(localBase?.hash ? { mergedFrom: localBase.hash.toLowerCase() } : {}),
+                                            ...(builtOn ? { mergedFrom: builtOn.toLowerCase() } : {}),
                                         };
                                         const entryCloud = {
                                             fileId: fileId || "",
@@ -1868,7 +1925,7 @@ async function pullFileUnchecked(
                                             hash: mergedHash,
                                             lastAction: "merge" as const,
                                             ancestorHash: item.hash?.toLowerCase() || "",
-                                            ...(localBase?.hash ? { mergedFrom: localBase.hash.toLowerCase() } : {}),
+                                            ...(builtOn ? { mergedFrom: builtOn.toLowerCase() } : {}),
                                         };
                                         ctx.dirtyPaths.set(item.path, Date.now());
                                         await saveLocalIndex(ctx);

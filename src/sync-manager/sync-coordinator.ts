@@ -302,7 +302,10 @@ export async function executeSmartSync(ctx: SyncContext, scanVault: boolean): Pr
         if (pushed) {
             await postPushPull(ctx);
         }
-        await retryOverwriteRepairs(ctx);
+        // A repaired note is in the cloud, its index entry not yet: other devices merging
+        // it before our next sync did not see that the replaced version is merged in,
+        // and repaired the same replacement again (a conflict copy of lines since edited).
+        if (await retryOverwriteRepairs(ctx)) await ctx.smartPush(false);
         await purgeTrashIfDue(ctx);
         await keepRevisionsIfDue(ctx);
         await checkStorageIfDue(ctx);
