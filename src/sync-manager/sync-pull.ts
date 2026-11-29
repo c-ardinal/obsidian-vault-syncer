@@ -1309,8 +1309,14 @@ export async function pullViaChangesAPI(
                 // Where the note is listed here now: the stored path is the cloud's name
                 // when the change came in, which our own move (pushed since) has left.
                 // Dropped as stale, the other device's version was never pulled here.
-                const path = Object.entries(ctx.index).find(([, e]) => e.fileId === r.file.id)?.[0] ?? r.file.path;
+                const indexedAt = Object.entries(ctx.index).find(([, e]) => e.fileId === r.file.id)?.[0];
+                let path = indexedAt ?? r.file.path;
                 const meta = await ctx.adapter.getFileMetadataById(r.file.id, path);
+                // Never pulled here, and its folder moved since (by a push of ours or
+                // another device's; the change feed lists the folder only): pulled
+                // where it is now. At the stored path, the note made the old folder
+                // here again, the moved one went without it.
+                if (!indexedAt && meta && basename(meta.path) === basename(path) && meta.path !== path) path = meta.path;
                 if (path !== file.path) file = { ...file, path };
                 if (!meta) {
                     ok = true; // gone remotely: its removal arrives as a change of its own

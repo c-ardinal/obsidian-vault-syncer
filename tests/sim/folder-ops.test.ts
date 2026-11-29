@@ -56,6 +56,8 @@
  *   gone from the renamed folder too
  * - a folder another device made inside a folder renamed here (rename not pushed
  *   yet): made here at its place in the renamed folder
+ * - a note whose pull failed here, in a folder this device renamed since (and
+ *   pushed): pulled into the renamed folder, the old one not made again
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -720,5 +722,36 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["notes/", "notes/moved/", "notes/moved/Keep.md", "notes/moved/deep/"]);
         expect(folders(a)).toEqual(["notes", "notes/moved", "notes/moved/deep"]);
         expect(folders(b)).toEqual(["notes", "notes/moved", "notes/moved/deep"]);
+    });
+
+    it("a note pulled again after its folder was renamed here goes into the renamed folder", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const c = await make("C");
+        await a.userCreate("notes/sub/Keep.md", "keep");
+        await syncAll([a, c]);
+        await a.userCreate("notes/sub/New.md", "new");
+        await sync(a);
+        const adapter = (c as unknown as { ctx: { adapter: { downloadFile(id: string, ...x: unknown[]): Promise<ArrayBuffer> } } }).ctx.adapter;
+        const real = adapter.downloadFile.bind(adapter);
+        const newId = (await (c as unknown as { ctx: { adapter: { getFileMetadata(p: string): Promise<{ id: string } | null> } } }).ctx.adapter.getFileMetadata("notes/sub/New.md"))!.id;
+        let failed = 0;
+        adapter.downloadFile = async (id: string, ...x: unknown[]) => {
+            if (id === newId && failed < 2) {
+                failed++;
+                throw new Error("download failed");
+            }
+            return real(id, ...x);
+        };
+        await sync(c);
+        await c.ops.rename("notes/sub", "notes/moved");
+        await sync(c);
+        adapter.downloadFile = real;
+        expect(failed).toBe(2);
+        await syncAll([c, a]);
+        expect(cloud()).toEqual(["notes/", "notes/moved/", "notes/moved/Keep.md", "notes/moved/New.md"]);
+        expect(folders(c)).toEqual(["notes", "notes/moved"]);
+        expect(folders(a)).toEqual(["notes", "notes/moved"]);
+        expect(Object.keys(c.userFiles()).sort()).toEqual(["notes/moved/Keep.md", "notes/moved/New.md"]);
     });
 });
