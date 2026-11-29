@@ -50,6 +50,10 @@
  *   that name: the new one stays where it is, with its notes
  * - a folder another device made inside a folder deleted here, after this device's
  *   pull and before its push removes that folder: kept, with its parent
+ * - a folder renamed here right after a pull followed the move of a folder inside
+ *   it (before that one was removed here): the moved one is not left behind
+ * - a folder deleted elsewhere inside a folder renamed here (rename not pushed yet):
+ *   gone from the renamed folder too
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -648,5 +652,56 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["Keep.md", "T/", "T/New/"]);
         expect(folders(a)).toEqual(["T", "T/New"]);
         expect(folders(b)).toEqual(["T", "T/New"]);
+    });
+
+    it("a folder renamed right after a pull followed a move out of it leaves nothing behind", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("archive");
+        await a.ops.createFolder("archive/box");
+        await a.ops.createFolder("notes");
+        await syncAll([a, b]);
+        expect(folders(b)).toEqual(["archive", "archive/box", "notes"]);
+        await b.ops.rename("archive/box", "notes/box");
+        await a.userEdit("Keep.md", "keep 2");
+        // B's move lands during A's push: only A's confirmation pull follows it
+        const adapter = (a as unknown as { ctx: { adapter: { uploadFile(...x: unknown[]): Promise<unknown> } } }).ctx.adapter;
+        const real = adapter.uploadFile.bind(adapter);
+        let raced = false;
+        adapter.uploadFile = async (...x: unknown[]) => {
+            if (!raced) {
+                raced = true;
+                await sync(b);
+            }
+            return real(...x);
+        };
+        await sync(a);
+        adapter.uploadFile = real;
+        expect(raced).toBe(true);
+        await a.ops.rename("archive", "Archive 2");
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Archive 2/", "Keep.md", "notes/", "notes/box/"]);
+        expect(folders(a)).toEqual(["Archive 2", "notes", "notes/box"]);
+        expect(folders(b)).toEqual(["Archive 2", "notes", "notes/box"]);
+    });
+
+    it("a folder deleted elsewhere inside a folder renamed here is gone from the renamed one", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const c = await make("C");
+        await a.ops.createFolder("T");
+        await a.ops.createFolder("T/deep");
+        await a.userCreate("T/Keep.md", "keep");
+        await syncAll([a, c]);
+        expect(folders(c)).toEqual(["T", "T/deep"]);
+        await c.ops.rename("T", "M");
+        await a.ops.rmdir("T/deep", true);
+        await sync(a);
+        await syncAll([c, a]);
+        expect(cloud()).toEqual(["M/", "M/Keep.md"]);
+        expect(folders(a)).toEqual(["M"]);
+        expect(folders(c)).toEqual(["M"]);
     });
 });

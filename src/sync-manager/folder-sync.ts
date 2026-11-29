@@ -154,6 +154,16 @@ export function noteLocalFolderMove(ctx: object, oldPath: string, newPath: strin
             s.moves.set(newPath + to.slice(oldPath.length), sub);
         }
     }
+    // So do the folders inside that left the cloud and are not removed here yet (a
+    // pull followed their move or deletion right before): left at the old path, the
+    // mark missed them and they stayed in the moved folder (pushed again as new)
+    for (const [old, gid] of [...s.gone]) {
+        if (old.startsWith(oldPath + "/")) {
+            s.gone.delete(old);
+            s.gone.set(newPath + old.slice(oldPath.length), gid);
+        }
+    }
+    s.changed = true;
 }
 
 /**
@@ -340,7 +350,7 @@ export async function noteFoldersInCloud(ctx: SyncContext, ids: Record<string, s
 }
 
 /** A known cloud folder (and the known folders inside it) left the cloud */
-function leave(s: FolderState, id: string): void {
+function leave(ctx: SyncContext, s: FolderState, id: string): void {
     // Pushed out of its place and now gone (deleted in the cloud): its place and the
     // folders that were inside it are taken away here (a folder known there now keeps its place)
     const shifted = s.displaced.get(id);
@@ -360,6 +370,11 @@ function leave(s: FolderState, id: string): void {
             s.known.delete(subId);
             s.notMade.delete(subId);
             s.gone.set(subPath, "");
+            // Inside a folder moved here (not pushed yet): here it is at the moved
+            // place. Left there, it stayed in the moved folder and was pushed again.
+            for (const [to, from] of ctx.pendingFolderMoves) {
+                if (subPath.startsWith(from + "/")) s.gone.set(to + subPath.slice(from.length), "");
+            }
         }
     }
 }
@@ -376,7 +391,7 @@ export async function followFolderChanges(
     const s = state.get(ctx);
     if (!s) return;
     for (const change of changes) {
-        if (change.removed || !change.file) leave(s, change.fileId);
+        if (change.removed || !change.file) leave(ctx, s, change.fileId);
         else if (change.file.kind === "folder" && change.file.path) await arrive(ctx, s, change.file.id, change.file.path);
     }
     await saveIfChanged(ctx, s);
@@ -417,8 +432,8 @@ export async function reconcileFolderTree(ctx: SyncContext): Promise<void> {
     const listed = await ctx.adapter.listFolders!();
     const s = state.get(ctx) ?? { known: new Map<string, string>(), gone: new Map<string, string>(), moves: new Map<string, string>(), displaced: new Map<string, string>(), notMade: new Set<string>() };
     const ids = new Set(listed.map((f) => f.id));
-    for (const id of [...s.known.keys()]) if (!ids.has(id)) leave(s, id);
-    for (const id of [...s.displaced.keys()]) if (!ids.has(id)) leave(s, id);
+    for (const id of [...s.known.keys()]) if (!ids.has(id)) leave(ctx, s, id);
+    for (const id of [...s.displaced.keys()]) if (!ids.has(id)) leave(ctx, s, id);
     for (const id of [...s.notMade]) if (!s.known.has(id)) s.notMade.delete(id);
     // Parents first: a moved parent carries its known subfolders with it
     for (const f of [...listed].sort((a, b) => a.path.split("/").length - b.path.split("/").length)) {
