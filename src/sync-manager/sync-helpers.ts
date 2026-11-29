@@ -538,6 +538,17 @@ export async function buildRemoteIndexPayload(ctx: SyncHelpersCtx): Promise<Arra
                     mine.hash &&
                     entry.hash.toLowerCase() !== mine.hash.toLowerCase()
                 ) {
+                    // Another file under this name that is gone from the cloud: a stale
+                    // entry (a device whose upload of a deleted file failed). Ours is
+                    // the current one, and taking theirs hid it from first syncs.
+                    if (
+                        entry.fileId &&
+                        mine.fileId &&
+                        entry.fileId !== mine.fileId &&
+                        !(await ctx.adapter.fileExistsById(entry.fileId).catch(() => true))
+                    ) {
+                        continue;
+                    }
                     merged[path] = entry;
                     kept++;
                 }

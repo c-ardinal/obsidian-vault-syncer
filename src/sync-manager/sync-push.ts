@@ -398,7 +398,12 @@ async function uploadRemoteIndex(ctx: SyncContext, againIfReplaced = true): Prom
         // versions a merge or repair took in) are learned now, and were missing from the
         // shared index until our next sync. A device repairing a replaced version
         // meanwhile did not see it merged in, and saved a conflict copy. Once only.
-        if (replacedOther && againIfReplaced) await uploadRemoteIndex(ctx, false);
+        if (replacedOther && againIfReplaced) {
+            await uploadRemoteIndex(ctx, false);
+            // Their file changes are not pulled here yet: upload again after the next pull
+            markIndexUploadOwed(ctx);
+            await saveIndex(ctx);
+        }
     } catch (e) {
         markIndexUploadOwed(ctx);
         await saveIndex(ctx).catch(() => {});

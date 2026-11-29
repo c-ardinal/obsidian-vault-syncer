@@ -1195,6 +1195,13 @@ const FIXED_REGRESSIONS: Case[] = [
         config: { seed: 3162, ...CHAOS, driveServer: true },
         expect: [],
     },
+    {
+        title: "drive chaos: an index entry for a deleted file does not replace the current one when indexes merge",
+        symptom:
+            "A device doing its first sync lacked a note: the shared index listed the id of a deleted note under its name",
+        config: { seed: 2383, ...CHAOS, driveServer: true },
+        expect: [],
+    },
 ];
 
 function configOf(c: Case, name: string): SimConfig {
