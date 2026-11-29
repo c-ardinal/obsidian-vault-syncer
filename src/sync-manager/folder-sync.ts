@@ -51,6 +51,13 @@ interface FolderState {
      */
     notMade: Set<string>;
     /**
+     * Folders that left the cloud with known folders inside (trashed, or moved out
+     * of the vault). Drive reports only the top folder when one comes back (restored,
+     * moved in again): the folders inside are listed then. Without it, the empty
+     * folders inside never came back here.
+     */
+    departed: Set<string>;
+    /**
      * The whole tree is to be listed (the change feed restarted from a new cursor:
      * folder changes before it are not in the feed). Saved, and cleared only once a
      * listing succeeded: a listing that failed was never tried again, the next sync
@@ -112,7 +119,9 @@ export function restoreCloudFolders(ctx: object, saved: unknown): void {
     }
     const savedNotMade = (s as { notMade?: unknown }).notMade;
     const notMade = new Set(Array.isArray(savedNotMade) ? savedNotMade.filter((id): id is string => typeof id === "string") : []);
-    state.set(ctx, { known, gone, moves, displaced, notMade, listingOwed: (s as { listingOwed?: unknown }).listingOwed === true });
+    const savedDeparted = (s as { departed?: unknown }).departed;
+    const departed = new Set(Array.isArray(savedDeparted) ? savedDeparted.filter((id): id is string => typeof id === "string") : []);
+    state.set(ctx, { known, gone, moves, displaced, notMade, departed, listingOwed: (s as { listingOwed?: unknown }).listingOwed === true });
 }
 
 export function cloudFoldersSnapshot(
@@ -124,6 +133,7 @@ export function cloudFoldersSnapshot(
           moves: Record<string, string>;
           displaced: Record<string, string>;
           notMade: string[];
+          departed: string[];
           listingOwed?: true;
       }
     | undefined {
@@ -133,6 +143,7 @@ export function cloudFoldersSnapshot(
     for (const to of [...s.moves.keys()]) if (!pending?.has(to)) s.moves.delete(to);
     return { known: Object.fromEntries(s.known), gone: Object.fromEntries(s.gone), moves: Object.fromEntries(s.moves), displaced: Object.fromEntries(s.displaced),
         notMade: [...s.notMade],
+        departed: [...s.departed],
         ...(s.listingOwed ? { listingOwed: true as const } : {}),
     };
 }
@@ -404,6 +415,39 @@ export async function noteFoldersInCloud(ctx: SyncContext, ids: Record<string, s
     await saveIfChanged(ctx, s);
 }
 
+/** Kept for the most recent folders only (a folder back after long is listed by a full scan) */
+const DEPARTED_KEPT = 200;
+
+function noteDeparted(s: FolderState, id: string): void {
+    s.departed.delete(id);
+    s.departed.add(id);
+    for (const old of s.departed) {
+        if (s.departed.size <= DEPARTED_KEPT) break;
+        s.departed.delete(old);
+    }
+}
+
+/**
+ * A folder that left the cloud with folders inside is back: the folders inside it
+ * now, listed (Drive reports none of them), arrive with it. A listing that failed
+ * leaves the whole tree to be listed by a later sync.
+ */
+async function arriveInside(ctx: SyncContext, s: FolderState, id: string, path: string): Promise<void> {
+    if (!s.departed.delete(id)) return;
+    s.changed = true;
+    let inside;
+    try {
+        inside = await ctx.adapter.listFiles(id);
+    } catch (e) {
+        await ctx.log(`[Folders] Could not list folder ${path} come back to the cloud: ${String(e)}`, "warn");
+        s.listingOwed = true;
+        return;
+    }
+    const sub = inside.filter((f) => f.kind === "folder" && f.path).sort((a, b) => a.path.split("/").length - b.path.split("/").length);
+    for (const f of sub) await arrive(ctx, s, f.id, `${path}/${f.path}`);
+    if (sub.length > 0) await ctx.log(`[Folders] Folder ${path} came back to the cloud with ${sub.length} folder(s) inside`, "debug");
+}
+
 /** A known cloud folder (and the known folders inside it) left the cloud */
 function leave(ctx: SyncContext, s: FolderState, id: string): void {
     // Pushed out of its place and now gone (deleted in the cloud): its place and the
@@ -420,8 +464,10 @@ function leave(ctx: SyncContext, s: FolderState, id: string): void {
     }
     const path = s.known.get(id);
     if (path === undefined) return;
+    const paths = [...s.known.values()];
     for (const [subId, subPath] of [...s.known]) {
         if (subId === id || subPath.startsWith(path + "/")) {
+            if (paths.some((p) => p.startsWith(subPath + "/"))) noteDeparted(s, subId);
             s.known.delete(subId);
             s.notMade.delete(subId);
             s.gone.set(subPath, "");
@@ -447,7 +493,10 @@ export async function followFolderChanges(
     if (!s) return;
     for (const change of changes) {
         if (change.removed || !change.file) leave(ctx, s, change.fileId);
-        else if (change.file.kind === "folder" && change.file.path) await arrive(ctx, s, change.file.id, change.file.path);
+        else if (change.file.kind === "folder" && change.file.path) {
+            await arrive(ctx, s, change.file.id, change.file.path);
+            if (s.known.get(change.file.id) === change.file.path) await arriveInside(ctx, s, change.file.id, change.file.path);
+        }
     }
     await saveIfChanged(ctx, s);
 }
@@ -485,11 +534,13 @@ export async function reconcileFolderTree(ctx: SyncContext): Promise<void> {
     if (!mirrorsFolders(ctx)) return;
     if (state.get(ctx) && !state.get(ctx)!.listingOwed) return;
     const listed = await ctx.adapter.listFolders!();
-    const s = state.get(ctx) ?? { known: new Map<string, string>(), gone: new Map<string, string>(), moves: new Map<string, string>(), displaced: new Map<string, string>(), notMade: new Set<string>() };
+    const s = state.get(ctx) ?? { known: new Map<string, string>(), gone: new Map<string, string>(), moves: new Map<string, string>(), displaced: new Map<string, string>(), notMade: new Set<string>(), departed: new Set<string>() };
     const ids = new Set(listed.map((f) => f.id));
     for (const id of [...s.known.keys()]) if (!ids.has(id)) leave(ctx, s, id);
     for (const id of [...s.displaced.keys()]) if (!ids.has(id)) leave(ctx, s, id);
     for (const id of [...s.notMade]) if (!s.known.has(id)) s.notMade.delete(id);
+    // (The whole tree is listed here: no folder to list on its own)
+    s.departed.clear();
     // Parents first: a moved parent carries its known subfolders with it
     for (const f of [...listed].sort((a, b) => a.path.split("/").length - b.path.split("/").length)) {
         await arrive(ctx, s, f.id, f.path);

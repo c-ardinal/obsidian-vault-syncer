@@ -93,5 +93,16 @@ export async function setup() {
         expect(found.files).toHaveLength(1);
         expect((await api("PATCH", `/drive/v3/files/${found.files[0].id}`, { name: to })).status).toBe(200);
     };
-    return { make, sync, syncAll, cloud, cloudFiles, files, folders, renameOnDrive };
+    /** A folder moved to another parent folder by a client that touches nothing else */
+    const moveOnDrive = async (name: string, toParent: string) => {
+        const items = [...(server as unknown as { items: Map<string, { id: string; name: string; parents: string[] }> }).items.values()];
+        const [item] = items.filter((x) => x.name === name);
+        const [parent] = items.filter((x) => x.name === toParent);
+        const res = await server.fetch(
+            `https://www.googleapis.com/drive/v3/files/${item.id}?addParents=${parent.id}&removeParents=${item.parents[0]}`,
+            { method: "PATCH", headers: { "Content-Type": "application/json" } },
+        );
+        expect(res.status).toBe(200);
+    };
+    return { make, sync, syncAll, cloud, cloudFiles, files, folders, renameOnDrive, moveOnDrive };
 }

@@ -90,6 +90,8 @@
  *   the index): the image and its folder stay in the cloud
  * - folders deleted on a device leaving images and media out: empty folders and
  *   folders inside go from the cloud, a folder holding an image stays
+ * - a folder tree moved out of the vault in Drive and back (Drive reports the top
+ *   folder only): the empty folders inside come back too
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -1222,5 +1224,22 @@ describe("folder and file operations between devices (folders checked too)", () 
         }
         expect(cloud()).toEqual(["Keep.md", "Pics/", "Pics/photo.png"]);
         expect(folders(a)).toEqual(["Pics"]);
+    });
+
+    it("a folder tree moved out of the vault and back brings its empty folders back", async () => {
+        const { make, sync, syncAll, cloud, folders, moveOnDrive } = await setup();
+        const a = await make("A");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("P");
+        await a.ops.createFolder("P/Empty");
+        await a.ops.createFolder("P/Empty/Deep");
+        await syncAll([a]);
+        await moveOnDrive("P", "ContractRoot");
+        for (let i = 0; i < 2; i++) await sync(a);
+        expect(folders(a)).toEqual([]);
+        await moveOnDrive("P", "ContractVault");
+        for (let i = 0; i < 2; i++) await sync(a);
+        expect(cloud()).toEqual(["Keep.md", "P/", "P/Empty/", "P/Empty/Deep/"]);
+        expect(folders(a)).toEqual(["P", "P/Empty", "P/Empty/Deep"]);
     });
 });
