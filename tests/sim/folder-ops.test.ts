@@ -77,6 +77,19 @@
  *   events only after that push started: the folders inside are pushed too
  * - a new folder renamed, its creation's response lost, renamed back before the
  *   retry: no folder is left in the cloud at the name in between
+ * - a folder under a name Windows cannot store: left in the cloud only there, the
+ *   sync goes on (and the folder is not taken for one deleted there)
+ * - folders moved out of folders moved before, three deep (none pushed yet): each
+ *   cloud folder is moved, with the folders inside it
+ * - a folder holding an empty folder renamed onto a folder made elsewhere
+ *   meanwhile: the empty folder joins too, before the old folder goes
+ * - folders renamed on a device leaving images and media out (no folder moves
+ *   as a whole there): empty folders and folders inside follow without a full
+ *   scan, a folder still holding an image left out stays in the cloud
+ * - a folder renamed after images and media were turned off (the image still in
+ *   the index): the image and its folder stay in the cloud
+ * - folders deleted on a device leaving images and media out: empty folders and
+ *   folders inside go from the cloud, a folder holding an image stays
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -469,11 +482,11 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(folders(b)).toEqual(["T"]);
         // Deleted on B with no vault event (app closed): the scan finds T missing
         await b.vaultAdapter.remove("T");
-        // Not marked as a folder deleted here (only the push's listing of the cloud
-        // folder would keep it then)
+        // Marked as a folder deleted here: the push's listing of the cloud folder
+        // keeps it (it holds a file B did not delete)
         const sc = (b as unknown as { ctx: Parameters<typeof scanVaultChanges>[0] & { deletedFolders: Set<string> } }).ctx;
         await scanVaultChanges(sc);
-        expect([...sc.deletedFolders]).toEqual([]);
+        expect([...sc.deletedFolders]).toEqual(["T"]);
         await sync(b, true);
         await syncAll([a, b]);
         expect(cloud()).toEqual(["Keep.md", "T/", "T/Excluded/", "T/Excluded/x.md"]);
@@ -1070,5 +1083,144 @@ describe("folder and file operations between devices (folders checked too)", () 
         }
         expect(cloud()).toEqual(["Keep.md", "sub/"]);
         expect(folders(b)).toEqual(["sub"]);
+    });
+
+    it("a folder under a name Windows cannot store does not stop the sync there", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const w = await make("W", undefined, { fs: "windows" });
+        await a.userCreate("Keep.md", "keep");
+        await syncAll([a, w]);
+        await a.ops.createFolder("Research:2026");
+        await a.ops.createFolder("Research:2026/inner");
+        await a.ops.createFolder("AUX");
+        await a.userEdit("Keep.md", "keep 2");
+        await sync(a);
+        await syncAll([w, a]);
+        expect(w.userFiles()["Keep.md"]).toBe("keep 2");
+        expect(folders(w)).toEqual([]);
+        expect(cloud()).toEqual(["AUX/", "Keep.md", "Research:2026/", "Research:2026/inner/"]);
+        await a.userEdit("Keep.md", "keep 3");
+        await syncAll([a, w]);
+        expect(w.userFiles()["Keep.md"]).toBe("keep 3");
+        expect(cloud()).toEqual(["AUX/", "Keep.md", "Research:2026/", "Research:2026/inner/"]);
+    });
+
+    it("folders moved out of moved folders three deep keep their cloud folders", async () => {
+        const { make, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.ops.createFolder("P");
+        await a.ops.createFolder("P/Child");
+        await a.ops.createFolder("P/Child/Inner");
+        await a.ops.createFolder("P/Child/Inner/Empty");
+        await syncAll([a, b]);
+        const ad = (a as unknown as { ctx: { adapter: { getFileMetadata(p: string): Promise<{ id: string } | null> } } }).ctx.adapter;
+        const inner = (await ad.getFileMetadata("P/Child/Inner"))!.id;
+        const empty = (await ad.getFileMetadata("P/Child/Inner/Empty"))!.id;
+        await a.ops.rename("P", "LongDestination");
+        await a.ops.rename("LongDestination/Child", "LongChild");
+        await a.ops.rename("LongChild/Inner", "I");
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["I/", "I/Empty/", "LongChild/", "LongDestination/"]);
+        expect((await ad.getFileMetadata("I"))?.id).toBe(inner);
+        expect((await ad.getFileMetadata("I/Empty"))?.id).toBe(empty);
+        expect(folders(b)).toEqual(["I", "I/Empty", "LongChild", "LongDestination"]);
+    });
+
+    it("an empty folder inside a folder renamed onto one made elsewhere joins it too", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.ops.createFolder("Source");
+        await a.ops.createFolder("Source/Empty");
+        await a.userCreate("Source/X.md", "x");
+        await syncAll([a, b]);
+        await a.userCreate("Target/Y.md", "y");
+        await sync(a);
+        await b.ops.rename("Source", "Target");
+        for (let i = 0; i < 3; i++) {
+            await sync(b);
+            await sync(a);
+        }
+        expect(cloud()).toEqual(["Target/", "Target/Empty/", "Target/X.md", "Target/Y.md"]);
+        expect(folders(a)).toEqual(["Target", "Target/Empty"]);
+        await syncAll([b, a]);
+        expect(folders(b)).toEqual(["Target", "Target/Empty"]);
+    });
+
+    it("folders renamed where images and media are left out follow without a full scan", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B", undefined, { settings: { syncImagesAndMedia: false } });
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("Empty");
+        await a.ops.createFolder("Notes/Inner");
+        await a.userCreate("Notes/N.md", "n");
+        await a.userCreate("Pics/P.md", "p");
+        await a.userCreate("Pics/photo.png", "png");
+        await syncAll([a, b]);
+        await b.ops.rename("Empty", "Renamed");
+        await b.ops.rename("Notes", "Moved");
+        await b.ops.rename("Pics", "Album");
+        for (let i = 0; i < 3; i++) {
+            await sync(b);
+            await sync(a);
+        }
+        // The image B leaves out keeps its folder; the rest follows
+        expect(cloud()).toEqual([
+            "Album/", "Album/P.md", "Keep.md", "Moved/", "Moved/Inner/", "Moved/N.md", "Pics/", "Pics/photo.png", "Renamed/",
+        ]);
+        expect(folders(a)).toEqual(["Album", "Moved", "Moved/Inner", "Pics", "Renamed"]);
+    });
+
+    it("a folder renamed after images and media were turned off keeps its image in the cloud", async () => {
+        const { make, sync, syncAll, cloud } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Pics/P.md", "p");
+        await a.userCreate("Pics/photo.png", "png");
+        await syncAll([a, b]);
+        // The image stays in B's index: missing there, it is not deleted there
+        b.settings.syncImagesAndMedia = false;
+        await sync(b, true);
+        await b.ops.rename("Pics", "Album");
+        for (let i = 0; i < 3; i++) {
+            await sync(b);
+            await sync(a);
+        }
+        expect(cloud()).toEqual(["Album/", "Album/P.md", "Pics/", "Pics/photo.png"]);
+    });
+
+    it("folders deleted where images and media are left out go from the cloud unless an image is inside", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B", undefined, { settings: { syncImagesAndMedia: false } });
+        const c = await make("C");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("Empty");
+        await a.ops.createFolder("Outer/Inner");
+        await a.userCreate("Outer/N.md", "n");
+        await a.userCreate("Pics/P.md", "p");
+        await a.userCreate("Pics/photo.png", "png");
+        await syncAll([a, b, c]);
+        c.settings.syncImagesAndMedia = false;
+        await sync(c, true);
+        await b.ops.rmdir("Empty", true);
+        await b.ops.rmdir("Outer", true);
+        await b.ops.rmdir("Pics", true);
+        for (let i = 0; i < 3; i++) {
+            await sync(b);
+            await sync(a);
+        }
+        expect(cloud()).toEqual(["Keep.md", "Pics/", "Pics/photo.png"]);
+        // C pulled the image before leaving images out: still in its index
+        await c.ops.rmdir("Pics", true);
+        for (let i = 0; i < 3; i++) {
+            await sync(c);
+            await sync(a);
+        }
+        expect(cloud()).toEqual(["Keep.md", "Pics/", "Pics/photo.png"]);
+        expect(folders(a)).toEqual(["Pics"]);
     });
 });

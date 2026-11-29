@@ -1,7 +1,7 @@
 import type { SyncContext } from "./context";
 import { CtxState } from "./context-state";
 import { makeLocalFolder, removeLocalFolderIfEmpty, shouldIgnore } from "./file-utils";
-import { pathKey } from "./path-collision";
+import { pathKey, windowsNameProblem } from "./path-collision";
 import { alignFolderSpelling, saveLocalIndex } from "./state";
 
 /**
@@ -69,8 +69,9 @@ export function mirrorsFolders(ctx: Pick<SyncContext, "adapter">): boolean {
 }
 
 /**
- * Folders outside the sync: hidden ones (config folder) and those left out by
- * settings, with everything inside them. A rule can leave out a folder but not
+ * Folders outside the sync: hidden ones (config folder), those left out by
+ * settings and those under a name this system cannot store, with everything
+ * inside them. A rule can leave out a folder but not
  * its subfolders (`Pictures.png` by the media toggle, not `Pictures.png/Empty`):
  * the scan does not go into a left-out folder, so a subfolder judged alone was
  * taken for one deleted here, and the push deleted it in the cloud.
@@ -78,6 +79,9 @@ export function mirrorsFolders(ctx: Pick<SyncContext, "adapter">): boolean {
 function outOfScope(ctx: SyncContext, path: string): boolean {
     const parts = path.split("/");
     if (parts.some((part) => part.startsWith("."))) return true;
+    // A name this system cannot store (made on macOS/Linux/iOS): left in the cloud
+    // only, as such a note is. Made here, the error stopped every sync at that page.
+    if (ctx.windowsNameRules && windowsNameProblem(path)) return true;
     for (let i = 1; i <= parts.length; i++) if (shouldIgnore(ctx, parts.slice(0, i).join("/"))) return true;
     return false;
 }
@@ -148,10 +152,13 @@ export function noteLocalFolderMove(ctx: object, oldPath: string, newPath: strin
     // Inside a folder moved here before (not pushed yet): the cloud has it under the
     // old place of that folder. Not found, the push made a new folder here and left
     // the one moved with the parent behind (with the folders inside it).
+    // Followed up the chain (each one's old place inside another moved folder).
     let inCloud = oldPath;
-    const pending = (ctx as { pendingFolderMoves?: Map<string, string> }).pendingFolderMoves;
-    for (const [to, from] of pending ?? []) {
-        if (oldPath.startsWith(to + "/")) inCloud = from + oldPath.slice(to.length);
+    const pending = [...((ctx as { pendingFolderMoves?: Map<string, string> }).pendingFolderMoves ?? [])];
+    for (let step = 0; step <= pending.length; step++) {
+        const via = pending.find(([to]) => inCloud.startsWith(to + "/"));
+        if (!via) break;
+        inCloud = via[1] + inCloud.slice(via[0].length);
     }
     const id = carried ?? [...s.known].find(([, p]) => p === inCloud)?.[0] ?? (s.gone.get(oldPath) || undefined);
     if (id) s.moves.set(newPath, id);
@@ -232,7 +239,7 @@ export function knownCloudFolders(ctx: SyncContext): Set<string> | undefined {
 }
 
 /** The known cloud folders inside a folder (any depth) */
-export function knownCloudFoldersUnder(ctx: SyncContext, folder: string): string[] {
+export function knownCloudFoldersUnder(ctx: object, folder: string): string[] {
     const s = state.get(ctx);
     if (!s) return [];
     return [...s.known.values()].filter((p) => p.startsWith(folder + "/"));

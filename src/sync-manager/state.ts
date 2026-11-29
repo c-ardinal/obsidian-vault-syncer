@@ -1,4 +1,4 @@
-import { cloudFoldersSnapshot, forgetCloudFolders, knowsCloudFolderPath, noteLocalFolderMove, restoreCloudFolders } from "./folder-sync";
+import { cloudFoldersSnapshot, forgetCloudFolders, knownCloudFoldersUnder, knowsCloudFolderPath, noteLocalFolderMove, restoreCloudFolders } from "./folder-sync";
 import { appliedScopeOf, restoreAppliedScope } from "./sync-scope";
 import {
     knownVaultRootOf,
@@ -1066,12 +1066,12 @@ export function markFolderDeleted(ctx: StateCtx, folderPath: string): void {
     if (shouldIgnore(ctx, folderPath)) return;
     // An empty folder the pull removed (see removeVacatedFolders)
     if (takeOwnFolderEvent(ctx, "delete", folderPath)) return;
-    if (holdsDeviceExcluded(ctx, folderPath, Object.keys(ctx.index))) {
-        void ctx.log(`[Dirty] Folder ${folderPath} holds files this device leaves out: its files are deleted one by one`, "debug");
-    } else {
-        ctx.deletedFolders.add(folderPath);
-        void ctx.log(`[Dirty] Marked for deletion (folder root): ${folderPath}`, "debug");
-    }
+    // Even one that may hold files this device leaves out (images and media off):
+    // the push removes the cloud folder only when it holds nothing but what was
+    // deleted here, its notes go one by one otherwise. Left to the notes, an empty
+    // folder (or one inside) stayed in the cloud for good.
+    ctx.deletedFolders.add(folderPath);
+    void ctx.log(`[Dirty] Marked for deletion (folder root): ${folderPath}`, "debug");
 
     const prefix = folderPath + "/";
     // A folder moved in here and not pushed yet: in the cloud it is still at its old
@@ -1081,8 +1081,6 @@ export function markFolderDeleted(ctx: StateCtx, folderPath: string): void {
         ctx.pendingFolderMoves.delete(to);
         ctx.dirtyPaths.delete(to);
         if (from.startsWith(prefix) || from === folderPath || shouldIgnore(ctx, from)) continue;
-        // (Holding files this device leaves out: its notes go one by one, as above)
-        if (holdsDeviceExcluded(ctx, from, Object.keys(ctx.index))) continue;
         ctx.deletedFolders.add(from);
         void ctx.log(`[Dirty] Marked for deletion (moved here, then deleted): ${from}`, "debug");
     }
@@ -1323,6 +1321,29 @@ function persistMove(ctx: StateCtx): void {
     void saveIndex(ctx).catch((e) => console.error("Vault Syncer: Failed to save index after a rename", e));
 }
 
+/**
+ * A folder renamed where this device leaves files out (images and media off, a
+ * pattern): the cloud folder cannot move as a whole, its notes move one by one.
+ * Only they were queued: an empty folder (or one inside) waited for a full scan.
+ * The folders are made at the new place, and the old one is removed; the deletion
+ * guard keeps it while it holds files not deleted here (those left out) and waits
+ * for notes still moving out.
+ */
+function queueFolderChangesOneByOne(ctx: StateCtx, cloudSource: string, newFolderPath: string): void {
+    if (cloudSource === newFolderPath) return;
+    if (!shouldIgnore(ctx, newFolderPath)) {
+        ctx.dirtyPaths.set(newFolderPath, Date.now());
+        for (const sub of knownCloudFoldersUnder(ctx, cloudSource)) {
+            const moved = newFolderPath + sub.slice(cloudSource.length);
+            if (!shouldIgnore(ctx, moved)) ctx.dirtyPaths.set(moved, Date.now());
+        }
+    }
+    if (!shouldIgnore(ctx, cloudSource) && knowsCloudFolderPath(ctx, cloudSource)) {
+        ctx.deletedFolders.add(cloudSource);
+        void ctx.log(`[Dirty] Folder ${cloudSource} renamed with files left out here: made again at ${newFolderPath}, old one removed`, "debug");
+    }
+}
+
 export function markFolderRenamed(
     ctx: StateCtx,
     oldFolderPath: string,
@@ -1377,6 +1398,7 @@ export function markFolderRenamed(
     // If the old folder was marked for deletion (via previous event),
     // we remove it since it's now a move.
     ctx.deletedFolders.delete(oldFolderPath);
+    if (!wholeFolder) queueFolderChangesOneByOne(ctx, cloudSource, newFolderPath);
 
     for (const oldPath of Object.keys(ctx.index)) {
         if (oldPath.startsWith(oldPrefix)) {

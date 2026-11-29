@@ -15,7 +15,6 @@ import {
     isAlwaysForbiddenOnRemote,
     shouldNotBeOnRemote,
     shouldIgnore,
-    holdsDeviceExcluded,
     isDeviceExcluded,
     deviceMaxFileBytes,
     exceedsDeviceSizeLimit,
@@ -86,7 +85,8 @@ async function folderToMove(ctx: SyncContext, oldPath: string, newPath: string):
  * A folder moved here onto one the cloud has there already (made or moved there by
  * another device): its notes move one by one into that one. The folder they leave
  * goes with the next push, as a folder deleted here (the guard waits for the notes
- * to leave it, and keeps it for what another device put there). Left as it was, it
+ * to leave it, and keeps it for what another device put there); the folders inside
+ * are made in the joined one first. Left as it was, it
  * stayed in the cloud, empty, and came back on every other device.
  */
 async function leaveMergedFolder(ctx: SyncContext, oldPath: string, newPath: string): Promise<void> {
@@ -94,6 +94,11 @@ async function leaveMergedFolder(ctx: SyncContext, oldPath: string, newPath: str
     if (!id || !knowsCloudFolderAt(ctx, id, oldPath) || (await ctx.vault.exists(oldPath))) return;
     const at = await ctx.adapter.getFileMetadataById(id, oldPath);
     if (at?.kind !== "folder" || at.path !== oldPath) return;
+    // The folders inside (empty ones too: only notes move one by one) are made in
+    // the folder joined first. Removed with the old folder without, they were lost
+    // on every other device.
+    const inside = await localFoldersUnder(ctx, newPath);
+    if (inside.length > 0) await noteFoldersInCloud(ctx, await ctx.adapter.ensureFoldersExist(inside));
     ctx.deletedFolders.add(oldPath);
     ctx.dirtyPaths.set(oldPath, Date.now());
     await ctx.log(`[Smart Push] Folder ${oldPath} moved onto ${newPath} already in the cloud: its notes move one by one, the folder goes next sync`, "info");
@@ -120,7 +125,6 @@ async function inferDeletedFolders(ctx: SyncContext): Promise<void> {
         while (folder) {
             if (checkedFolders.has(folder)) break;
             if (shouldIgnore(ctx, folder)) break;
-            if (holdsDeviceExcluded(ctx, folder, Object.keys(ctx.index))) break;
             if (ctx.deletedFolders.has(folder)) {
                 checkedFolders.add(folder);
                 break;
@@ -184,6 +188,10 @@ async function removesOnlyDeletedNotes(
     for (const [p, e] of Object.entries(ctx.index)) {
         if (!e.fileId) continue;
         if (p.startsWith(prefix)) {
+            // Left out here (images and media turned off since, a pattern): missing
+            // here, it is not deleted here. Taken for deleted, the folder went with
+            // it from every device.
+            if (shouldIgnore(ctx, p)) continue;
             if (!(await ctx.vault.exists(p))) deletedHere.add(e.fileId);
         } else if (ctx.dirtyPaths.has(p)) movedOut.add(e.fileId);
     }
@@ -655,8 +663,6 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
             for (const sub of knownCloudFoldersUnder(ctx, folder)) {
                 if (await ctx.vault.exists(sub)) continue;
                 if (!(await ctx.vault.exists(dirname(sub)))) continue;
-                // (Holding files this device leaves out: it stays, as in markFolderDeleted)
-                if (holdsDeviceExcluded(ctx, sub, Object.keys(ctx.index))) continue;
                 ctx.deletedFolders.add(sub);
             }
         }
