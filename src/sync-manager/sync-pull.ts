@@ -2051,11 +2051,14 @@ async function processChangePage(
                                     "noticeFileRenamed",
                                     `${basename(oldPath)} -> ${basename(newPath)}`,
                                 );
-                            } else if (await waitForVanishEvent(ctx, oldPath)) {
+                            } else if (heldForLateEvent(ctx.index[oldPath]) && (await waitForVanishEvent(ctx, oldPath))) {
                                 // Moved or renamed here a moment ago (its folder too), the event
                                 // still on its way: dropping the entry now made the event find no
                                 // synced file, and the moved note went up as a second copy.
                                 // Followed later (retrySkippedRenames), once that is settled.
+                                // Only for a note as last synced: an entry of our own upload wins
+                                // over the cloud's name in our next index upload, which would undo
+                                // the rename for every device syncing from it meanwhile.
                                 skippedRenamesOf(ctx).set(cloudFile.id, newPath);
                                 continue;
                             } else {
@@ -2439,6 +2442,10 @@ function skippedRenamesOf(ctx: SyncContext): Map<string, string> {
 }
 
 /** Follow remote renames skipped earlier once their new name is free here */
+function heldForLateEvent(entry: LocalFileIndex[string] | undefined): boolean {
+    return !!entry && entry.lastAction !== "push" && entry.lastAction !== "merge" && !entry.forcePush && !entry.pendingMove;
+}
+
 async function retrySkippedRenames(ctx: SyncContext): Promise<void> {
     const m = skippedRenames.get(ctx);
     if (!m || m.size === 0) return;

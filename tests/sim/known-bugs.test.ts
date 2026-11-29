@@ -1182,6 +1182,19 @@ const FIXED_REGRESSIONS: Case[] = [
         config: { seed: 3182, ...FOLDERS },
         expect: [],
     },
+    {
+        title: "chaos: a cloud rename of our own upload gone from here is not held back (our index upload would undo it)",
+        symptom:
+            "A device doing its first sync got the note under its old name: our shared index kept the old name while the rename waited",
+        config: { seed: 2032, ...CHAOS },
+        expect: [],
+    },
+    {
+        title: "drive chaos: a cloud rename of our own upload gone from here is not held back",
+        symptom: "A device lacked a renamed note: the shared index listed it under the old name",
+        config: { seed: 3162, ...CHAOS, driveServer: true },
+        expect: [],
+    },
 ];
 
 function configOf(c: Case, name: string): SimConfig {
