@@ -27,6 +27,7 @@ import {
     forgetAttemptedUpload,
     isAttemptedUpload,
     markIndexUploadOwed,
+    noteMergedIn,
     moveAttemptedUploads,
     pendingPullsOf,
     peekAttemptedUpload,
@@ -1855,6 +1856,15 @@ async function pullFileUnchecked(
                                         lastAction: "pull" as const,
                                         ancestorHash: remoteGotHash,
                                     };
+                                    // The remote already holds all of our content, so also the
+                                    // versions it was built on (our own upload whose response was
+                                    // lost, among them): recorded as taken in by the remote.
+                                    if (remoteGotHash) {
+                                        const ours = [builtOn, baseHash, localBase.hash].filter(
+                                            (h): h is string => !!h && h.toLowerCase() !== remoteGotHash.toLowerCase(),
+                                        );
+                                        if (ours.length > 0) noteMergedIn(ctx, remoteGotHash, ours);
+                                    }
                                     await ctx.notify(
                                         "noticeRemoteMergeSynced",
                                         basename(item.path),

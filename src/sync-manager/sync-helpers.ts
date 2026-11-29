@@ -84,6 +84,14 @@ function mergeOriginsForUpload(ctx: SyncHelpersCtx, index: LocalFileIndex): Merg
     return out;
 }
 
+/**
+ * The cloud version `hash` holds the versions `from` too (found by a merge here: ours
+ * merged with it came out as exactly that version). Uploaded with the next index.
+ */
+export function noteMergedIn(ctx: SyncHelpersCtx, hash: string, from: string[]): void {
+    noteIncludes(ctx, hash, from);
+}
+
 /** The versions the cloud version with this hash was merged from, as far as known here */
 export function includesOf(ctx: SyncHelpersCtx, hash: string | undefined): string[] {
     return (hash && knownIncludes.get(ctx)?.get(hash.toLowerCase())) || [];
@@ -602,11 +610,14 @@ export async function buildRemoteIndexPayload(ctx: SyncHelpersCtx): Promise<Arra
     // A merge of ours carries the versions the remote version it merged carried
     // (another device's merge of a version our upload had replaced, see
     // overwrite-recovery): kept transitively, a few at most.
+    // A plain edit on top of such a version carries them as well: a device repairing a
+    // version replaced before it otherwise found the newest version unrelated to it and
+    // saved a conflict copy of lines edited since.
     for (const [p, e] of Object.entries(merged)) {
-        if (!e.includes || !e.ancestorHash) continue;
+        if (!e.ancestorHash || !e.hash || e.hash.toLowerCase() === e.ancestorHash.toLowerCase()) continue;
         const inherited = includesOf(ctx, e.ancestorHash);
         if (inherited.length === 0) continue;
-        merged[p] = { ...e, includes: [...new Set([...e.includes, ...inherited])].slice(0, 8) };
+        merged[p] = { ...e, includes: [...new Set([...(e.includes ?? []), ...inherited])].slice(0, 8) };
     }
     for (const [p, e] of Object.entries(merged)) {
         if (e.remoteDeletionSeenAt === undefined) continue;
