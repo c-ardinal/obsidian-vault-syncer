@@ -590,6 +590,14 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
         inCloud?: number;
         /** add: the cloud folder at the path then, which is not the one made (see folderAdded) */
         cloudId?: string;
+        /** remove: the folder left the cloud since */
+        left?: boolean;
+        /**
+         * remove: a note came back into the folder (in the cloud after it left there,
+         * or into the remover's vault before its removal was pushed): back for that
+         * note, as an edit wins over a deletion
+         */
+        heldNote?: boolean;
     }[] = [];
     const cloudFolderId = (path: string) => cloud.driveServer?.vaultItems().get(path + "/")?.id;
     const ancestorsOf = (p: string) => {
@@ -619,7 +627,15 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
             if (c.outcome !== "ok" || !MUTATING_METHODS.has(c.method)) return;
             const items = cloud.driveServer!.vaultItems();
             for (const e of folderEvents) {
-                if (e.kind !== "add" || e.inCloud !== undefined) continue;
+                if (e.kind === "remove") {
+                    if (e.heldNote) continue;
+                    const under = (k: string) => k.startsWith(e.path + "/");
+                    if (!e.left) e.left = !items.has(e.path + "/");
+                    else e.heldNote = [...items].some(([k, v]) => !v.folder && under(k));
+                    if (!e.heldNote) e.heldNote = Object.keys(devices.get(e.dev)?.userFiles() ?? {}).some(under);
+                    continue;
+                }
+                if (e.inCloud !== undefined) continue;
                 const id = items.get(e.path + "/")?.id;
                 if (id !== undefined && id !== e.cloudId) e.inCloud = Date.now();
             }
@@ -890,8 +906,16 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
         // Had device `who` seen, by `at`, the folder a user made (in the cloud by then,
         // and a sync of `who` began after)? One never pushed (its mark lost with a
         // restart, found by a later scan) it could not have seen.
-        const seen = (e: (typeof folderEvents)[number], who: string, at: number) =>
-            e.inCloud !== undefined && devices.get(who)!.completedSyncs.some((x) => x.start >= e.inCloud! && x.end <= at);
+        // The folder made is in the cloud once a sync of its device ran after (another
+        // device's folder at the path, there before, is not it: a device offline all
+        // along kept its own folder)
+        const seen = (e: (typeof folderEvents)[number], who: string, at: number) => {
+            if (e.inCloud === undefined) return false;
+            const pushed = devices.get(e.dev)!.completedSyncs.find((x) => x.ran && x.start >= e.at);
+            if (!pushed) return false;
+            const from = Math.max(e.inCloud, pushed.start);
+            return devices.get(who)!.completedSyncs.some((x) => x.ran && x.start >= from && x.end <= at);
+        };
         const touches = (e: (typeof folderEvents)[number], f: string) =>
             e.path === f || (e.kind === "remove" && f.startsWith(e.path + "/"));
         for (const f of cloudFolders) {
@@ -899,7 +923,12 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
             const history = folderEvents.filter((e) => touches(e, f));
             const last = history[history.length - 1];
             if (!last || last.kind !== "remove") continue;
-            const unseenAdd = history.some((e) => e.kind === "add" && e.dev !== last.dev && !seen(e, last.dev, last.at));
+            // Back with a note that won over the deletion, then left by it: no folder revived
+            if (last.heldNote) continue;
+            // A folder made inside it that the remover had not seen keeps it (as a
+            // note made there meanwhile would)
+            const inside = folderEvents.filter((e) => e.kind === "add" && e.path.startsWith(f + "/") && cloudFolders.includes(e.path));
+            const unseenAdd = [...history, ...inside].some((e) => e.kind === "add" && e.dev !== last.dev && !seen(e, last.dev, last.at));
             if (!unseenAdd) fail("FOLDER_REVIVED", `${f} is in the cloud again after ${last.dev} moved or deleted it`);
         }
     };

@@ -272,7 +272,9 @@ export class SimDevice {
             this.fs === "windows" ||
             (this.fs === "real-fs" && (process.platform === "darwin" || process.platform === "win32"));
         this.ctx.log = async (msg: string, level = "info") => {
-            if (alive()) opts.log(this.name, `${level.toUpperCase()} ${msg}`);
+            if (!alive()) return;
+            if (msg.includes("=== SMART SYNC COMPLETED ===")) this.syncRunsDone++;
+            opts.log(this.name, `${level.toUpperCase()} ${msg}`);
         };
         this.onBoot?.(this);
     }
@@ -486,18 +488,24 @@ export class SimDevice {
 
     // ─── Sync ───
 
-    /** Syncs that finished without an error (virtual times), for "had it seen X" checks */
-    readonly completedSyncs: { start: number; end: number }[] = [];
+    /**
+     * Syncs that finished without an error (virtual times), for "had it seen X" checks.
+     * ran: it went through (not stopped early, e.g. by a failed check while offline).
+     */
+    readonly completedSyncs: { start: number; end: number; ran: boolean }[] = [];
+    /** Syncs that went through to their end (counted from the sync's own log) */
+    private syncRunsDone = 0;
 
     /** Fire-and-forget sync (like a trigger). Errors are recorded, not thrown. */
     startSync(trigger: SyncTrigger = "timer-sync", scanVault = false): Promise<void> {
         this.syncsStarted++;
         const gen = this.generation;
         const start = Date.now();
+        const runsBefore = this.syncRunsDone;
         const p = this.sm
             .requestSmartSync(trigger, scanVault)
             .then(async () => {
-                if (gen === this.generation) this.completedSyncs.push({ start, end: Date.now() });
+                if (gen === this.generation) this.completedSyncs.push({ start, end: Date.now(), ran: this.syncRunsDone > runsBefore });
                 if (gen === this.generation && this.afterSync) await this.afterSync(this);
             })
             .catch((e) => {
@@ -543,7 +551,7 @@ export class SimDevice {
             pendingPulls: [...pendingPullsOf(this.ctx).values()].map((p) => p.file.path),
             /** Deletions of our uploads waiting for the deleting device's mark */
             waitingDeletions: Object.entries(this.ctx.index)
-                .filter(([, e]) => e.remoteDeletionSeenAt !== undefined)
+                .filter(([, e]) => (e as { remoteDeletionSeenAt?: number }).remoteDeletionSeenAt !== undefined)
                 .map(([p]) => p),
             pendingConflicts: Object.entries(this.ctx.localIndex)
                 .filter(([, e]: any) => e.pendingConflict)
