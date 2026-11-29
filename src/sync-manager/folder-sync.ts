@@ -198,14 +198,16 @@ export function knownCloudFoldersUnder(ctx: SyncContext, folder: string): string
 
 /**
  * Whether a folder arriving here waits for a local change around it (made by the
- * push of that change instead). A folder new to this device inside one deleted here
- * (another device made it meanwhile) is made, as a note new there is pulled: the
- * folder deleted here then exists again, and the push does not remove it from the
- * cloud with the new folder in it (its other folders and deleted notes still go).
+ * push of that change instead). A folder that comes into one deleted here from
+ * outside it (made there, or moved in, by another device meanwhile) is made, as a
+ * note new there is pulled: the folder deleted here then exists again, and the
+ * push does not remove it from the cloud with that folder in it (its other folders
+ * and deleted notes still go).
  */
-function waitsForLocalChange(ctx: SyncContext, path: string, isNew: boolean): boolean {
+function waitsForLocalChange(ctx: SyncContext, path: string, before: string | undefined): boolean {
     if (!localChangePending(ctx, path)) return false;
-    if (!isNew) return true;
+    const deletedHere = (p: string) => [...ctx.deletedFolders].some((d) => p === d || p.startsWith(d + "/"));
+    if (before !== undefined && deletedHere(before)) return true;
     for (const [to, from] of ctx.pendingFolderMoves) {
         if (to === path || from === path || from.startsWith(path + "/") || path.startsWith(from + "/")) return true;
     }
@@ -254,7 +256,7 @@ async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string
             continue;
         }
         s.notMade.delete(placeId);
-        if (waitsForLocalChange(ctx, p, from.get(placeId) === undefined)) continue;
+        if (waitsForLocalChange(ctx, p, from.get(placeId))) continue;
         // Made first, then known: an app killed in between finds a folder it does not
         // know (pushed again, a no-op), never a known one missing (deleted in the cloud)
         if (await makeLocalFolder(ctx, p)) await ctx.log(`[Folders] Made folder from the cloud: ${p}`, "debug");
