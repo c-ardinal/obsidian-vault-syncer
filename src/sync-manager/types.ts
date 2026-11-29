@@ -60,7 +60,16 @@ export interface LocalFileIndex {
          *  history: another device may have uploaded over ours from an older base (the
          *  cloud has no compare-and-set), and then we merge instead of accepting it. */
         ownPushBase?: string;
-/** True when this device detected a conflict and is waiting for another device to resolve it */
+        /**
+         * Local only: when this device's index first recorded its upload of the
+         * version `pushedHash` (Unix ms; noted while lastAction is "push", kept when
+         * the confirming pull sets it to "pull"). Valid while pushedHash equals hash. A
+         * conversion on another device may have read the old folder before such an
+         * upload arrived there (see rebaseOntoVaultFolder).
+         */
+        pushedAt?: number;
+        pushedHash?: string;
+        /** True when this device detected a conflict and is waiting for another device to resolve it */
         pendingConflict?: boolean;
         /** If true, force upload even if hash matches (used for renaming to trigger PATCH) */
         forcePush?: boolean;

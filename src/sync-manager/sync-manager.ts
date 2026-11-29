@@ -787,7 +787,7 @@ export class SyncManager {
             return;
         }
         this.currentTrigger = trigger;
-        // After a conversion: the old folder is checked and deleted once its grace time is over
+        // After a conversion that kept the old folder: it is checked and deleted now
         await this.migrationService.finishBackupCleanup();
         try {
             const result = await _requestSmartSync(this as unknown as SyncContext, scanVault);

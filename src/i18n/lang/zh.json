@@ -409,7 +409,7 @@
     "addonErrorWrite": "无法保存附加组件。请检查存储空间后重试。",
     "noticeAddonRequired": "⚠️ Vault Syncer: 此仓库使用了此设备上未安装的附加组件。请在“设置 → 附加组件”中安装。同步已暂停。",
     "noticeVaultConverting": "⚠️ Vault Syncer: 另一台设备正在为此仓库设置附加组件。完成之前同步已暂停。",
-    "noticeBackupKept": "ℹ️ Vault Syncer: 其他设备也在同步此仓库，因此转换前的旧文件夹（云端）将保留约1小时，以便合并其他设备的更改。保留期结束后，将在同步时自动删除。",
+    "noticeBackupKept": "ℹ️ Vault Syncer: 转换期间其他设备发送了更改，因此暂时保留转换前的旧文件夹（云端）。下次同步时将合并这些更改并自动删除旧文件夹。",
     "noticeBackupDeleted": "✅ Vault Syncer: 已从云端删除转换前的旧文件夹。",
     "labelTransferStatus": "传输状态（Vault Syncer）",
     "labelTransferStatusCommand": "显示传输状态",

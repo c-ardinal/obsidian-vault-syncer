@@ -348,7 +348,7 @@ describe("MigrationService - Branch Coverage Tests", () => {
             );
         });
 
-        it("keeps the old folder at finalize and retries a failed cleanup later", async () => {
+        it("keeps the old folder when it cannot be deleted at finalize, and retries at the next sync", async () => {
             vi.useFakeTimers({ toFake: ["Date"] });
             try {
                 const files = new Map<string, string>();
@@ -376,12 +376,11 @@ describe("MigrationService - Branch Coverage Tests", () => {
                 const svc = new MigrationService(baseAdapter, lockService, ctx);
                 await svc.startMigration("password");
                 await svc.finalizeMigration(tempAdapter);
-                expect(baseAdapter.deleteFile).not.toHaveBeenCalled();
                 expect(ctx.syncState).toBe("IDLE");
                 expect(svc.isMigrating).toBe(false);
                 expect(files.has(record)).toBe(true);
+                expect(ctx.notify).toHaveBeenCalledWith("noticeBackupKept");
 
-                vi.setSystemTime(Date.now() + 2 * 3600 * 1000);
                 await svc.finishBackupCleanup();
                 expect(ctx.log).toHaveBeenCalledWith(
                     expect.stringContaining("Backup folder cleanup failed"),

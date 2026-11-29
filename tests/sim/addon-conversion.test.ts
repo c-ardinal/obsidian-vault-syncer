@@ -48,6 +48,9 @@ import { DecryptionError } from "../../src/encryption/errors";
 import type { CloudAdapter } from "../../src/types/adapter";
 import type { ICryptoEngine } from "../../src/encryption/interfaces";
 import { PlanDecision } from "../../src/sync-manager/sync-plan";
+import { LATE_PUSH_CLOCK_MARGIN_MS } from "../../src/sync-manager/vault-folder";
+import { listTrash, restoreFromTrash, trashAdapterOf } from "../../src/sync-manager/remote-trash";
+import { isConflictCopyPath } from "../../src/sync-manager/conflict-resolution";
 
 const PASSWORD = "pw";
 
@@ -164,19 +167,50 @@ async function setup() {
     };
     const folderNames = () =>
         items().filter((i) => i.mimeType.endsWith("folder") && pathOf(i).split("/").length === 2).map((i) => i.name);
-    /** Convert the vault on `dev` the way the add-on's setup dialog does */
-    const convert = async (dev: SimDevice) => {
+    /**
+     * Convert the vault on `dev` the way the add-on's setup dialog does.
+     * keepOld: the old folder looks changed since the catch-up read it (as after
+     * a late push), so it stays until the next sync of `dev` cleans it up.
+     */
+    const convert = async (dev: SimDevice, opts: { keepOld?: boolean } = {}) => {
+        const svc = dev.sm.migrationService;
+        if (opts.keepOld) {
+            const unchanged = svc as unknown as { oldFolderUnchanged: (name: string) => Promise<boolean> };
+            const real = unchanged.oldFolderUnchanged.bind(svc);
+            unchanged.oldFolderUnchanged = async () => false;
+            try {
+                await convertWith(dev);
+            } finally {
+                unchanged.oldFolderUnchanged = real;
+            }
+            return;
+        }
+        await convertWith(dev);
+    };
+    const convertWith = async (dev: SimDevice) => {
         const svc = dev.sm.migrationService;
         const temp = await svc.startMigration(PASSWORD);
         await svc.runMigration(temp, () => {});
         await svc.finalizeMigration(temp);
         dev.settings.e2eeEnabled = true;
     };
+    /**
+     * The converting device does not clean the old folder up until the returned
+     * function is called (as when its app is closed right after the conversion)
+     */
+    const holdCleanup = (dev: SimDevice) => {
+        const svc = dev.sm.migrationService;
+        const real = svc.finishBackupCleanup.bind(svc);
+        svc.finishBackupCleanup = async () => {};
+        return () => {
+            svc.finishBackupCleanup = real;
+        };
+    };
     /** Delete a cloud item the way another client does (shows up in the change feed) */
     const remove = async (id: string) => {
         await driveAdapterOnFakeServer(server).adapter.deleteFile(id);
     };
-    return { server, make, sync, vaultFiles, folderNames, convert, logs, notices, prompts, items, pathOf, remove };
+    return { server, make, sync, vaultFiles, folderNames, convert, holdCleanup, logs, notices, prompts, items, pathOf, remove };
 }
 
 /** Stored bytes of a converted file: the plain text followed by the engine's marker */
@@ -221,8 +255,14 @@ describe("vault converted while another device runs (Drive)", () => {
             await t.sync(a.dev);
             expect(b.dev.userFiles()).toEqual({ "one.md": "one\n", "dir/two.md": "two\n", "both.md": "both\n", "gone.md": "gone\n" });
 
-            await t.convert(b.dev);
+            // The old folder stays only when it changed after the catch-up and B has
+            // not cleaned it up yet; otherwise the conversion deletes it at once
+            if (old !== "deleted") t.holdCleanup(b.dev);
+            await t.convert(b.dev, { keepOld: old !== "deleted" });
             for (const [p, bytes] of Object.entries(t.vaultFiles())) expect(decryptable(bytes), p).toBe(true);
+            if (old === "deleted") {
+                expect(t.folderNames().filter((n) => n.includes("-Backup-")), "the unencrypted old folder is deleted at once").toEqual([]);
+            }
 
             // B goes on working in the converted vault before A follows
             await b.dev.userEdit("dir/two.md", "two\nedited on B\n");
@@ -230,13 +270,11 @@ describe("vault converted while another device runs (Drive)", () => {
             await b.dev.userDelete("gone.md");
             await t.sync(b.dev);
 
-            const backup = t.items().find((i) => i.name.includes("-Backup-"))!;
-            expect(backup, "the old folder is kept while another device syncs the vault").toBeTruthy();
             if (old === "no-lock") {
+                const backup = t.items().find((i) => i.name.includes("-Backup-"))!;
                 const lock = t.items().find((i) => i.name === "migration.lock" && i.parents[0] === backup.id)!;
                 await t.remove(lock.id);
             }
-            if (old === "deleted") await t.remove(backup.id);
 
             // A edits a note before it knows of the conversion, then syncs
             await a.dev.userEdit("one.md", "one\nedited on A\n");
@@ -320,8 +358,8 @@ describe("vault converted while another device runs (Drive)", () => {
             await t.sync(a.dev, false, "timer-sync");
             expect(a.dev.settings.e2eeEnabled).toBe(false);
 
-            await t.convert(b.dev);
-            if (old === "deleted") await t.remove(t.items().find((i) => i.name.includes("-Backup-"))!.id);
+            if (old === "lock") t.holdCleanup(b.dev);
+            await t.convert(b.dev, { keepOld: old === "lock" });
             t.notices.A.length = 0;
             await t.sync(a.dev, false, "timer-sync");
 
@@ -343,10 +381,10 @@ describe("vault converted while another device runs (Drive)", () => {
             await t.sync(a.dev);
             await t.sync(b.dev);
             await t.sync(a.dev);
-            await t.convert(b.dev);
+            if (old === "lock") t.holdCleanup(b.dev);
+            await t.convert(b.dev, { keepOld: old === "lock" });
             await b.dev.userDelete("gone.md");
             await t.sync(b.dev);
-            if (old === "deleted") await t.remove(t.items().find((i) => i.name.includes("-Backup-"))!.id);
 
             await a.dev.userEdit("gone.md", "gone\nedited on A after B deleted it\n");
             await t.sync(a.dev);
@@ -432,7 +470,8 @@ describe("vault converted while another device runs (Drive)", () => {
             await c.dev.userEdit("dir/two.md", "two\nedited on C offline\n");
             await c.dev.userCreate("c-offline.md", "made on C offline\n");
 
-            await t.convert(b.dev);
+            if (old === "kept") t.holdCleanup(b.dev);
+            await t.convert(b.dev, { keepOld: old === "kept" });
             await b.dev.userEdit("both.md", "both\nB's line\n");
             await b.dev.userDelete("gone.md");
             await b.dev.userRename("ren.md", "renamed.md");
@@ -464,7 +503,7 @@ describe("vault converted while another device runs (Drive)", () => {
             await a.dev.sm.vaultLockService.uploadLockFile("LOCK-2");
 
             // C comes back (the app starts), maybe after the old folder is gone
-            if (old === "deleted") await t.remove(t.items().find((i) => i.name.includes("-Backup-"))!.id);
+            expect(t.folderNames().filter((n) => n.includes("-Backup-"))).toHaveLength(old === "kept" ? 1 : 0);
             await c.dev.restart();
             t.notices.C.length = 0;
             await t.sync(c.dev);
@@ -562,7 +601,7 @@ describe("vault converted while another device runs (Drive)", () => {
                 await x.engine.unlockVault("LOCK", PASSWORD);
                 await t.sync(x.dev);
             };
-            /** The grace time is over: B's next sync cleans the old folder up */
+            /** B's next sync cleans the old folder up (it was kept: A's late push arrived in it) */
             const cleanUp = async () => {
                 vi.setSystemTime(Date.now() + 2 * HOUR);
                 await t.sync(b.dev);
@@ -953,7 +992,7 @@ describe("vault converted while another device runs (Drive)", () => {
      * last was edited on another device before the conversion. The conversion
      * never read this device's version either, but here the vault's is the newer.
      */
-    for (const old of ["kept", "cleaned up"] as const) {
+    for (const old of ["kept", "deleted at once"] as const) {
         it(`a device that was behind takes the converted version without a copy (old folder ${old})`, async () => {
             const t = await setup();
             const a = await t.make("A");
@@ -961,14 +1000,13 @@ describe("vault converted while another device runs (Drive)", () => {
             await a.dev.userCreate("one.md", "one\n");
             await t.sync(a.dev);
             await t.sync(b.dev);
+            // A sent its version well before the conversion started
+            vi.setSystemTime(Date.now() + 2 * LATE_PUSH_CLOCK_MARGIN_MS);
             await b.dev.userEdit("one.md", "one\nedited on B before the conversion\n");
             await t.sync(b.dev);
-            await t.convert(b.dev);
-            if (old === "cleaned up") {
-                vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
-                await t.sync(b.dev);
-                expect(t.folderNames().filter((n) => n.includes("-Backup-"))).toEqual([]);
-            }
+            if (old === "kept") t.holdCleanup(b.dev);
+            await t.convert(b.dev, { keepOld: old === "kept" });
+            expect(t.folderNames().filter((n) => n.includes("-Backup-"))).toHaveLength(old === "kept" ? 1 : 0);
             await t.sync(a.dev);
             await a.engine.unlockVault("LOCK", PASSWORD);
             for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
@@ -1054,7 +1092,7 @@ describe("vault converted while another device runs (Drive)", () => {
                 expect(loser.dev.sm.migrationService.isMigrating).toBe(false);
                 expect(t.folderNames().filter((n) => n.includes("Temp-Encrypted")), "no temporary folder left").toEqual([]);
                 expect(t.folderNames().filter((n) => n === "ContractVault")).toHaveLength(1);
-                expect(t.folderNames().filter((n) => n.includes("-Backup-"))).toHaveLength(1);
+                expect(t.folderNames().filter((n) => n.includes("-Backup-")), "the unencrypted old folder is deleted at once").toEqual([]);
                 // The device that gave up follows the conversion like any other device
                 await t.sync(loser.dev);
                 expect(loser.dev.settings.e2eeEnabled).toBe(true);
@@ -1404,7 +1442,7 @@ describe("vault converted while another device runs (Drive)", () => {
             });
         }
 
-        it("a device record that cannot be read still keeps the old folder", async () => {
+        it("a device record that cannot be read: the old folder is still deleted at once", async () => {
             const t = await setup();
             const a = await t.make("A");
             const b = await t.make("B");
@@ -1421,7 +1459,183 @@ describe("vault converted while another device runs (Drive)", () => {
             };
             await t.convert(b.dev);
             base.downloadFile = download;
-            expect(t.folderNames().filter((n) => n.includes("-Backup-")), "kept for the grace time").toHaveLength(1);
+            expect(t.folderNames().filter((n) => n.includes("-Backup-")), "nothing arrived in it late").toEqual([]);
+        });
+
+        /**
+         * A's sync read the locks before B created the migration lock. While it
+         * sends, B converts the vault: `during` runs B's conversion at A's first
+         * upload, which goes on afterwards (into the old folder, or nowhere).
+         */
+        type During = (s: { t: Awaited<ReturnType<typeof setup>>; b: SimDevice; go: () => Promise<unknown> }) => Promise<unknown>;
+        async function sendDuringConversion(during: During, at: string) {
+            const t = await setup();
+            const a = await t.make("A");
+            const b = await t.make("B");
+            await a.dev.userCreate("one.md", "one\n");
+            await a.dev.userCreate("two.md", "two\n");
+            for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
+            vi.setSystemTime(Date.now() + 2 * LATE_PUSH_CLOCK_MARGIN_MS);
+            await a.dev.userEdit("one.md", "one\nedited on A\n");
+            await a.dev.userCreate("late.md", "late\n");
+            const base = a.dev.sm.baseAdapter as unknown as { uploadFile: (...args: unknown[]) => Promise<unknown> };
+            const upload = base.uploadFile.bind(base);
+            let first = true;
+            base.uploadFile = async (...args: unknown[]) => {
+                if (!first || args[0] !== at) return upload(...args);
+                first = false;
+                let result: unknown;
+                await during({ t, b: b.dev, go: async () => (result = await upload(...args)) });
+                return result;
+            };
+            const aLock = a.dev.sm.vaultLockService;
+            const check = aLock.getMigrationLock.bind(aLock);
+            aLock.getMigrationLock = async () => null;
+            await vi.advanceTimersByTimeAsync(50);
+            await drive(a.dev.startSync("manual-sync", false), 600_000);
+            await drive(a.dev.transfersSettled(), 600_000);
+            aLock.getMigrationLock = check;
+            base.uploadFile = upload;
+            expect(first, "A sent something").toBe(false);
+            expect(t.folderNames().filter((n) => n.includes("-Backup-")), "the unencrypted old folder is gone").toEqual([]);
+            for (const [p, bytes] of Object.entries(t.vaultFiles())) expect(decryptable(bytes), p).toBe(true);
+            a.dev.syncErrors.length = 0;
+            await t.sync(a.dev);
+            await a.engine.unlockVault("LOCK", PASSWORD);
+            for (let i = 0; i < 3; i++) for (const x of [a, b]) await t.sync(x.dev);
+            // (a conflict copy stays on the device that made it)
+            const shared = (x: SimDevice) => Object.fromEntries(Object.entries(x.userFiles()).filter(([p]) => !isConflictCopyPath(p)));
+            expect(shared(b.dev)).toEqual(shared(a.dev));
+            expect(a.dev.syncErrors).toEqual([]);
+            expect(b.dev.syncErrors).toEqual([]);
+            for (const [p, bytes] of Object.entries(t.vaultFiles())) expect(decryptable(bytes), p).toBe(true);
+            return { t, a, b };
+        }
+
+        for (const at of ["one.md", "late.md"]) it(`an upload sent after the old folder was deleted fails, and its device sends it again (${at})`, async () => {
+            const { a } = await sendDuringConversion(async ({ t, b, go }) => {
+                await t.convert(b);
+                await go();
+            }, at);
+            expect(a.dev.userFiles(), "no copy").toEqual({ "one.md": "one\nedited on A\n", "two.md": "two\n", "late.md": "late\n" });
+        });
+
+        it("an edit that lands right before the kept old folder is cleaned up stays on its device as a copy", async () => {
+            const { a } = await sendDuringConversion(async ({ t, b, go }) => {
+                // The old folder is kept at the swap (something arrived late); B's
+                // next sync cleans it up while A's upload is still on its way
+                const release = t.holdCleanup(b);
+                await t.convert(b, { keepOld: true });
+                release();
+                const svc = b.sm.migrationService as unknown as { markConversionCleaned: (skipped?: Record<string, string>) => Promise<void> };
+                const real = svc.markConversionCleaned.bind(svc);
+                svc.markConversionCleaned = async (skipped?: Record<string, string>) => {
+                    await real(skipped);
+                    await go();
+                };
+                await b.sm.migrationService.finishBackupCleanup();
+                svc.markConversionCleaned = real;
+            }, "one.md");
+            const files = a.dev.userFiles();
+            expect(Object.values(files), "A's edit is kept").toContain("one\nedited on A\n");
+            expect(files["late.md"]).toBe("late\n");
+        });
+
+        it("an edit that lands right before the old folder is deleted stays on its device as a copy", async () => {
+            const { a } = await sendDuringConversion(async ({ t, b, go }) => {
+                const svc = b.sm.migrationService as unknown as { oldFolderUnchanged: (name: string) => Promise<boolean> };
+                const real = svc.oldFolderUnchanged.bind(svc);
+                svc.oldFolderUnchanged = async (name: string) => {
+                    const unchanged = await real(name);
+                    await go();
+                    return unchanged;
+                };
+                await t.convert(b);
+                svc.oldFolderUnchanged = real;
+            }, "one.md");
+            const files = a.dev.userFiles();
+            expect(Object.values(files), "A's edit is kept").toContain("one\nedited on A\n");
+            expect(files["late.md"]).toBe("late\n");
+        });
+    });
+
+    /**
+     * The cloud trash keeps a copy of every note deleted on a device. Copies
+     * made before the conversion must not stay there as they were stored then.
+     */
+    describe("the cloud trash of a converted vault", () => {
+        const TRASH = "ContractRoot/.vault-syncer-trash_ContractVault/";
+        const trashFiles = (t: Awaited<ReturnType<typeof setup>>) =>
+            t.items().filter((i) => !i.mimeType.endsWith("folder") && t.pathOf(i).startsWith(TRASH));
+
+        for (const old of ["deleted at once", "kept"] as const) {
+            it(`holds only converted copies once the old folder is gone (old folder ${old})`, async () => {
+                const t = await setup();
+                const a = await t.make("A");
+                const b = await t.make("B");
+                await a.dev.userCreate("one.md", "one\n");
+                await a.dev.userCreate("gone.md", "gone\n");
+                await a.dev.userCreate("dir/also-gone.md", "also gone\n");
+                for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
+                await a.dev.userDelete("gone.md");
+                await a.dev.userDelete("dir/also-gone.md");
+                for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
+                expect(trashFiles(t), "copies of the deleted notes").toHaveLength(2);
+                expect(trashFiles(t).every((i) => !decryptable(i.content ?? new Uint8Array()))).toBe(true);
+
+                const release = old === "kept" ? t.holdCleanup(b.dev) : () => {};
+                await t.convert(b.dev, { keepOld: old === "kept" });
+                if (old === "kept") {
+                    expect(t.folderNames().filter((n) => n.includes("-Backup-"))).toHaveLength(1);
+                    release();
+                    await t.sync(b.dev);
+                }
+                expect(t.folderNames().filter((n) => n.includes("-Backup-"))).toEqual([]);
+                const after = trashFiles(t);
+                expect(after.map((i) => t.pathOf(i).split("/").slice(3).join("/")).sort()).toEqual(["dir/also-gone.md", "gone.md"]);
+                for (const i of after) expect(decryptable(i.content ?? new Uint8Array()), t.pathOf(i)).toBe(true);
+
+                // A copy restored from the trash is a note of the converted vault like any other
+                const trashed = await listTrash(b.dev.sm.adapter);
+                const gone = trashed.find((f) => f.originalPath === "gone.md")!;
+                expect(gone).toBeDefined();
+                expect(await restoreFromTrash(b.dev.sm.adapter, gone)).toBe("gone.md");
+                const restored = (await b.dev.sm.adapter.getFileMetadata("gone.md"))!;
+                expect(decryptable(t.vaultFiles()["gone.md"])).toBe(true);
+                expect(new TextDecoder().decode(await b.dev.sm.adapter.downloadFile(restored.id))).toBe("gone\n");
+                await t.sync(a.dev);
+                await a.engine.unlockVault("LOCK", PASSWORD);
+                for (let i = 0; i < 3; i++) for (const x of [a, b]) await t.sync(x.dev);
+                expect(a.dev.syncErrors).toEqual([]);
+                expect(b.dev.syncErrors).toEqual([]);
+                for (const [p, bytes] of Object.entries(t.vaultFiles())) expect(decryptable(bytes), p).toBe(true);
+            });
+        }
+
+        it("a copy that could not be converted is converted at the next sync", async () => {
+            const t = await setup();
+            const a = await t.make("A");
+            const b = await t.make("B");
+            await a.dev.userCreate("gone.md", "gone\n");
+            for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
+            await a.dev.userDelete("gone.md");
+            for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
+            const copy = trashFiles(t)[0];
+            // Any adapter of the account (the trash has one of its own)
+            const proto = Object.getPrototypeOf(trashAdapterOf(b.dev.sm.baseAdapter)!) as { downloadFile(id: string): Promise<ArrayBuffer> };
+            const download = proto.downloadFile;
+            let failing = true;
+            const spy = vi.spyOn(proto, "downloadFile").mockImplementation(async function (this: unknown, id: string) {
+                if (failing && id === copy.id) throw new Error("transient read failure");
+                return download.call(this, id);
+            });
+            await t.convert(b.dev);
+            expect(decryptable(trashFiles(t)[0].content ?? new Uint8Array()), "not converted yet").toBe(false);
+            failing = false;
+            spy.mockRestore();
+            await t.sync(b.dev);
+            expect(trashFiles(t)).toHaveLength(1);
+            expect(decryptable(trashFiles(t)[0].content ?? new Uint8Array())).toBe(true);
         });
     });
 

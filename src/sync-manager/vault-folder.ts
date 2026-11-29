@@ -138,6 +138,9 @@ export async function resentDeletedSince(
     return gone;
 }
 
+/** How far the clocks of two devices may differ (see rebaseOntoVaultFolder) */
+export const LATE_PUSH_CLOCK_MARGIN_MS = 5 * 60 * 1000;
+
 /** The new vault folder is a converted vault this device has not unlocked yet */
 export class VaultConvertedError extends Error {
     constructor() {
@@ -188,6 +191,12 @@ export interface ConversionBase {
      * follows, as before the cleanup.
      */
     skipped?: Record<string, string>;
+    /**
+     * When the conversion started (the converting device's clock, ms): a device
+     * whose last sync lies well before it cannot have pushed into the old folder
+     * too late (see LocalFileIndex pushedAt). Absent: unknown, any may have.
+     */
+    startedAt?: number;
 }
 
 export const NO_CONVERSION_BASE: ConversionBase = { paths: {}, cleaned: false };
@@ -198,13 +207,14 @@ export function conversionBaseOf(
     ids: Record<string, string>,
     scanPlain: Record<string, string>,
     cleaned: boolean,
+    startedAt?: number,
 ): ConversionBase {
     const paths: Record<string, string> = {};
     for (const [path, e] of Object.entries(index)) {
         const content = e.plainHash ?? e.hash;
         if (content) paths[path] = content;
     }
-    return { paths, scan, ids, scanPlain, cleaned };
+    return { paths, scan, ids, scanPlain, cleaned, ...(startedAt !== undefined ? { startedAt } : {}) };
 }
 
 function stringMap(value: unknown): Record<string, string> | undefined {
@@ -223,6 +233,7 @@ export function parseConversionBase(text: string): ConversionBase {
             scanPlain?: unknown;
             cleaned?: unknown;
             skipped?: unknown;
+            startedAt?: unknown;
         };
         const scan = stringMap(doc.scan);
         const ids = stringMap(doc.ids);
@@ -235,6 +246,7 @@ export function parseConversionBase(text: string): ConversionBase {
             ...(scanPlain ? { scanPlain } : {}),
             cleaned: doc.cleaned === true,
             ...(skipped ? { skipped } : {}),
+            ...(typeof doc.startedAt === "number" && Number.isFinite(doc.startedAt) ? { startedAt: doc.startedAt } : {}),
         };
     } catch {
         return { ...NO_CONVERSION_BASE };
@@ -378,6 +390,19 @@ export async function rebaseOntoVaultFolder(
 ): Promise<RebaseResult> {
     const count: RebaseResult = { same: 0, changed: 0, deleted: 0, dropped: 0, deletedHere: [], lateHere: [], resent: [], deletedLate: [], unsure: [] };
     const paths = new Set([...Object.keys(ctx.localIndex), ...Object.keys(ctx.index)]);
+    /**
+     * This device's upload of the version it holds of a note may have reached the
+     * old folder after the conversion read it: it was sent after the conversion
+     * started, give or take LATE_PUSH_CLOCK_MARGIN_MS for the clocks of the two
+     * devices. Sent earlier, it was in the old folder before the conversion read
+     * it, and a version the vault does not hold is an older one.
+     */
+    const mayHaveSentLate = (e: LocalFileIndex[string] | undefined): boolean =>
+        !!e?.hash &&
+        e.pushedHash === e.hash &&
+        (base.startedAt === undefined ||
+            e.pushedAt === undefined ||
+            e.pushedAt >= base.startedAt - LATE_PUSH_CLOCK_MARGIN_MS);
     for (const path of paths) {
         const old = ctx.localIndex[path] ?? ctx.index[path];
         // A note renamed here and not yet on the cloud: its cloud file is still under the old name
@@ -422,7 +447,10 @@ export async function rebaseOntoVaultFolder(
         // folder tells: its file still holds this device's version in the second case.
         const mine = old.hash?.toLowerCase();
         const lateKnown = !base.cleaned || base.skipped?.[from ?? path]?.toLowerCase() === mine;
-        if (!same && base.scan && lateKnown && mine && old.fileId && base.scan[from ?? path]?.toLowerCase() !== mine) {
+        // (The old folder is deleted while a sync of this device may still send:
+        // what arrived right before that is in no record, only the time tells)
+        const sentLate = mayHaveSentLate(ctx.localIndex[path]);
+        if (!same && base.scan && (lateKnown || sentLate) && mine && old.fileId && base.scan[from ?? path]?.toLowerCase() !== mine) {
             const there = (await oldVersionNow(old.fileId))?.toLowerCase() ?? null;
             // The late version is an edit of what the conversion read. When the vault
             // still holds exactly that, the content here goes up as an edit of it.
@@ -448,7 +476,11 @@ export async function rebaseOntoVaultFolder(
             // The vault holds another version by now (the two are concurrent), or the
             // old folder is gone before its late pushes were brought over: an
             // untouched file here would be replaced by the vault's without a trace
-            if ((there === mine || there === null) && (await localContent(path)) === lastSynced) count.unsure.push(path);
+            // (Gone from the old folder: only a device that synced while the conversion
+            // ran may hold a version pushed too late; any other holds an older one)
+            if ((there === mine || (there === null && sentLate)) && (await localContent(path)) === lastSynced) {
+                count.unsure.push(path);
+            }
         }
         // The old folder's hash never equals a hash of the new file: "an older version"
         const hash = same ? now.hash : old.hash;

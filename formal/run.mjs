@@ -31,6 +31,7 @@ const RUNS = [
     { spec: "Migration", cfg: "Migration3x2", expect: "pass" },
     { spec: "Migration", cfg: "MigrationLocked", expect: "pass" },
     { spec: "Migration", cfg: "MigrationLateDelete", expect: ["NoLateResurrection"] },
+    { spec: "Migration", cfg: "MigrationAtOnceNoCopy", expect: ["NoLostEdit"] },
     { spec: "Migration", cfg: "MigrationPR43", expect: ["NoResurrection", "NoLostEdit"] },
     { spec: "Migration", cfg: "MigrationLegacy", expect: ["NoLostEdit", "NoResurrection"] },
     { spec: "Migration", cfg: "MigrationNoFollow", expect: ["SeesConversion"] },
