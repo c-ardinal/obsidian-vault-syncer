@@ -27,6 +27,8 @@
  *   on the other device
  * - a note replaced by an empty folder of the same name: the other device gets
  *   the folder once the note is gone, and does not delete it from the cloud
+ * - a folder deleted on one device while another made a subfolder in it: the new
+ *   subfolder stays (as a new note there would), with its parent
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -369,5 +371,23 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["Box.md/", "Keep.md"]);
         expect(files(b)).toEqual({ "Keep.md": "keep" });
         expect(folders(b)).toEqual(["Box.md"]);
+    });
+
+    it("a subfolder made in a folder deleted meanwhile on another device stays", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("T");
+        await a.ops.createFolder("T/Old");
+        await syncAll([a, b]);
+        await a.ops.rmdir("T", true);
+        await b.ops.createFolder("T/New");
+        await sync(b);
+        await sync(a);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Keep.md", "T/", "T/New/"]);
+        expect(folders(a)).toEqual(["T", "T/New"]);
+        expect(folders(b)).toEqual(["T", "T/New"]);
     });
 });
