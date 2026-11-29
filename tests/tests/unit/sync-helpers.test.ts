@@ -341,6 +341,22 @@ describe("checkIndexOverwrite (shared index uploaded by two devices at once)", (
         expect(pendingPullsOf(ctx).get(theirs.id)?.file.path).toBe("notes/theirs.md");
     });
 
+    it("also notices it when our upload was sent first but reached the cloud last", async () => {
+        // The modified time of a revision is the one the uploader sent: an upload that
+        // waited on a slow network carries an earlier time than the index another
+        // device uploaded meanwhile. Ordered by that time, ours looked like the first
+        // revision, the other index was missed, and its files stayed out of the
+        // shared index (settings-matrix combo-20 seed 5).
+        const adapter = new MockCloudAdapter();
+        const ctx = makeCtx(adapter);
+        await buildRemoteIndexPayload(ctx); // reads the cloud's index (none yet)
+        const sentAt = Date.now() - 5_000;
+        await adapter.uploadFile(INDEX, bytes("other device"), Date.now());
+        const ours = await adapter.uploadFile(INDEX, bytes("ours"), sentAt);
+        await checkIndexOverwrite(ctx, ours);
+        expect(owesIndexUpload(ctx)).toBe(true);
+    });
+
     it("does nothing when ours directly follows the version we merged with", async () => {
         const adapter = new MockCloudAdapter();
         const ctx = makeCtx(adapter);

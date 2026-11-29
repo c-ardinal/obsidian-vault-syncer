@@ -33,6 +33,8 @@ export class AddonInstallModal extends Modal {
     private reviewEl: HTMLElement | null = null;
     private pickButton: HTMLButtonElement | null = null;
     private renderer = new Component();
+    /** Called once the dialog is closed */
+    onClosed: (() => void) | null = null;
 
     constructor(
         app: App,
@@ -96,6 +98,7 @@ export class AddonInstallModal extends Modal {
     onClose(): void {
         this.renderer.unload();
         this.contentEl.empty();
+        this.onClosed?.();
     }
 
     private setStatus(text: string, isError: boolean): void {

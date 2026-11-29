@@ -182,6 +182,65 @@ describe("Bug 1: E2EE auto-detection in requestSmartSync", () => {
         expect(notifications).toEqual(["noticeE2EEAutoEnabled", "noticeVaultLocked"]);
         expect(prompts).toBe(1);
     });
+    it("asks once when several sync requests meet the converted vault at the same time", async () => {
+        // Real device (0.19.4, no add-on): interval, layout-change and modify
+        // triggers ran their vault-lock checks side by side right after another
+        // device converted the vault; each showed the notice and opened the
+        // install dialog, stacked five or six times.
+        const cloud = new MockCloudAdapter();
+        const device = new DeviceSimulator("NewDevice", cloud);
+        await cloud.uploadFile(
+            vaultLockPath(),
+            new TextEncoder().encode("encrypted-lock-blob").buffer as ArrayBuffer,
+            Date.now(),
+        );
+        sm(device).onSaveSettings = async () => {};
+        let prompts = 0;
+        sm(device).onVaultAccessRequired = async () => void prompts++;
+        const notifications: string[] = [];
+        sm(device).notify = async (key: string) => {
+            notifications.push(key);
+        };
+
+        await Promise.all([
+            device.syncManager.requestSmartSync("timer-sync"),
+            device.syncManager.requestSmartSync("timer-sync"),
+            device.syncManager.requestSmartSync("layout-sync"),
+            device.syncManager.requestSmartSync("modify-sync"),
+            device.syncManager.requestSmartSync("timer-sync"),
+        ]);
+
+        expect(notifications).toEqual(["noticeAddonRequired"]);
+        expect(prompts).toBe(1);
+        expect(sm(device).settings.e2eeEnabled).toBe(true);
+    });
+
+    it("still answers a manual sync that arrives while an automatic one checks the vault", async () => {
+        const cloud = new MockCloudAdapter();
+        const device = new DeviceSimulator("NewDevice", cloud);
+        await cloud.uploadFile(
+            vaultLockPath(),
+            new TextEncoder().encode("encrypted-lock-blob").buffer as ArrayBuffer,
+            Date.now(),
+        );
+        sm(device).onSaveSettings = async () => {};
+        let prompts = 0;
+        sm(device).onVaultAccessRequired = async () => void prompts++;
+        const notifications: string[] = [];
+        sm(device).notify = async (key: string) => {
+            notifications.push(key);
+        };
+
+        await Promise.all([
+            device.syncManager.requestSmartSync("timer-sync"),
+            device.syncManager.requestSmartSync("timer-sync"),
+            device.syncManager.requestSmartSync("manual-sync"),
+        ]);
+
+        // The user's own request still gets its answer, the dialog opens once
+        expect(notifications).toEqual(["noticeAddonRequired", "noticeAddonRequired"]);
+        expect(prompts).toBe(1);
+    });
 });
 
 // =============================================================================

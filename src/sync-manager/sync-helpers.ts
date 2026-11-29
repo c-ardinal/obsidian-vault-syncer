@@ -328,9 +328,11 @@ export async function checkIndexOverwrite(ctx: SyncContext, uploaded: { id: stri
     if (mergedFrom === undefined || !uploaded.hash || !capabilitiesOf(ctx.adapter).revisions) return;
     if (!ctx.adapter.listRevisions) return;
     try {
-        const revisions = [...(await ctx.adapter.listRevisions(ctx.pluginDataPath, uploaded.id))].sort(
-            (a, b) => a.modifiedTime - b.modifiedTime,
-        );
+        // In the order the cloud stored them (Drive lists revisions oldest first). Not
+        // by modified time: that is the time the uploader sent, and an upload held up
+        // by the network carries an earlier one than an index that reached the cloud
+        // before it, which then looked like it came after ours and was missed.
+        const revisions = await ctx.adapter.listRevisions(ctx.pluginDataPath, uploaded.id);
         const ours = revisions.map((r) => r.hash?.toLowerCase()).lastIndexOf(uploaded.hash.toLowerCase());
         if (ours < 0) return;
         const before = ours > 0 ? revisions[ours - 1].hash?.toLowerCase() : "";
