@@ -1080,10 +1080,11 @@ export function markFolderDeleted(ctx: StateCtx, folderPath: string): void {
         if (to !== folderPath && !to.startsWith(prefix)) continue;
         ctx.pendingFolderMoves.delete(to);
         ctx.dirtyPaths.delete(to);
-        if (!from.startsWith(prefix) && from !== folderPath && !shouldIgnore(ctx, from)) {
-            ctx.deletedFolders.add(from);
-            void ctx.log(`[Dirty] Marked for deletion (moved here, then deleted): ${from}`, "debug");
-        }
+        if (from.startsWith(prefix) || from === folderPath || shouldIgnore(ctx, from)) continue;
+        // (Holding files this device leaves out: its notes go one by one, as above)
+        if (holdsDeviceExcluded(ctx, from, Object.keys(ctx.index))) continue;
+        ctx.deletedFolders.add(from);
+        void ctx.log(`[Dirty] Marked for deletion (moved here, then deleted): ${from}`, "debug");
     }
     for (const path of Object.keys(ctx.index)) {
         if (path.startsWith(prefix) && !shouldIgnore(ctx, path)) {

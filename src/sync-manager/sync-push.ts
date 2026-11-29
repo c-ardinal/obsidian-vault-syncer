@@ -147,6 +147,8 @@ async function removesOnlyDeletedNotes(
     ctx: SyncContext,
     folderPath: string,
     folderId: string,
+    /** Gets the ids of what the cloud folder holds, as listed */
+    listed?: (ids: Set<string>) => void,
 ): Promise<boolean | "unknown"> {
     let inside: CloudFile[];
     try {
@@ -155,6 +157,7 @@ async function removesOnlyDeletedNotes(
         await ctx.log(`[Smart Push] Could not list folder ${folderPath}: ${String(e)}`, "warn");
         return "unknown";
     }
+    listed?.(new Set(inside.map((f) => f.id)));
     const prefix = folderPath + "/";
     const deletedHere = new Set<string>();
     for (const [p, e] of Object.entries(ctx.index)) {
@@ -187,6 +190,8 @@ async function executeFolderDeletions(
 
     // planned is sorted by depth (deepest first) to handle nested deletions cleanly
     for (const folderPath of folders) {
+        /** Files under the folder here that the cloud holds elsewhere: not gone with it */
+        const elsewhere = new Set<string>();
         try {
             const found = await ctx.adapter.getFileMetadata(folderPath);
             // Another folder there now (moved or made there by another device since
@@ -206,7 +211,10 @@ async function executeFolderDeletions(
                         "info",
                     );
                 };
-                const removable = meta.kind === "folder" ? await removesOnlyDeletedNotes(ctx, folderPath, meta.id) : true;
+                /** What the cloud folder held when last listed */
+                let inside = new Set<string>();
+                const listed = (ids: Set<string>) => (inside = ids);
+                const removable = meta.kind === "folder" ? await removesOnlyDeletedNotes(ctx, folderPath, meta.id, listed) : true;
                 if (removable === "unknown") continue;
                 if (!removable) {
                     await decline();
@@ -224,7 +232,7 @@ async function executeFolderDeletions(
                                 // device uploaded into it meanwhile (while the copies to
                                 // the trash were made) went with the folder, on every device
                                 // (checked again by the next push, which declines it then)
-                                stillRemovable: async () => (await removesOnlyDeletedNotes(ctx, folderPath, meta.id)) === true,
+                                stillRemovable: async () => (await removesOnlyDeletedNotes(ctx, folderPath, meta.id, listed)) === true,
                             },
                             "user-folder",
                         );
@@ -233,9 +241,13 @@ async function executeFolderDeletions(
                         await ctx.log(`[Smart Push] Folder ${folderPath} changed while being deleted: checked again next sync`, "info");
                         continue;
                     }
-                    // The files inside went with it, each as last seen here
+                    // The files inside went with it, each as last seen here. A file moved
+                    // in here and not pushed was elsewhere in the cloud: it stays marked
+                    // and goes one by one (taken for gone, its deletion was lost)
                     for (const [p, e] of Object.entries(ctx.index)) {
-                        if (p.startsWith(folderPath + "/") && e.fileId) noteDeletionMark(ctx, e.fileId, e.hash, { path: p, plain: e.plainHash ?? e.hash });
+                        if (!p.startsWith(folderPath + "/") || !e.fileId) continue;
+                        if (inside.has(e.fileId)) noteDeletionMark(ctx, e.fileId, e.hash, { path: p, plain: e.plainHash ?? e.hash });
+                        else elsewhere.add(p);
                     }
                     forgetFolderInCloud(ctx, meta.id);
                     recordActivity(ctx, "delete", folderPath);
@@ -271,13 +283,13 @@ async function executeFolderDeletions(
             // of that name): what is in it now is not part of the deletion. Clearing it
             // too left a new note there unsynced for good.
             for (const dirtyPath of Array.from(ctx.dirtyPaths.keys())) {
-                if (dirtyPath.startsWith(prefix) && !(await ctx.vault.exists(dirtyPath))) {
+                if (dirtyPath.startsWith(prefix) && !elsewhere.has(dirtyPath) && !(await ctx.vault.exists(dirtyPath))) {
                     ctx.dirtyPaths.delete(dirtyPath);
                 }
             }
             const allPaths = Object.keys(ctx.index);
             for (const path of allPaths) {
-                if (path.startsWith(prefix) && !(await ctx.vault.exists(path))) {
+                if (path.startsWith(prefix) && !elsewhere.has(path) && !(await ctx.vault.exists(path))) {
                     delete ctx.index[path];
                     delete ctx.localIndex[path];
                 }
@@ -591,7 +603,11 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
             await ctx.log(`[Smart Push] Folder ${folder} exists again: deleting its notes one by one`, "debug");
             // The cloud folders that were inside and are not here again went with it
             for (const sub of knownCloudFoldersUnder(ctx, folder)) {
-                if (!(await ctx.vault.exists(sub)) && (await ctx.vault.exists(dirname(sub)))) ctx.deletedFolders.add(sub);
+                if (await ctx.vault.exists(sub)) continue;
+                if (!(await ctx.vault.exists(dirname(sub)))) continue;
+                // (Holding files this device leaves out: it stays, as in markFolderDeleted)
+                if (holdsDeviceExcluded(ctx, sub, Object.keys(ctx.index))) continue;
+                ctx.deletedFolders.add(sub);
             }
         }
     }

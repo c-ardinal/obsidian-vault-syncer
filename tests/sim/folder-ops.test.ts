@@ -30,11 +30,17 @@
  * - a folder deleted on one device while another made a subfolder in it, or moved
  *   a synced folder into it: that subfolder stays (as a new note there would),
  *   with its parent
+ * - a folder deleted here while the app was closed, holding files this device
+ *   leaves out: only the files synced here go, the folder and the files left out
+ *   stay in the cloud and on the other device (the same for such a folder moved
+ *   into a folder that is then deleted before the push, whose synced notes are
+ *   still deleted: they were elsewhere in the cloud, not in the folder removed)
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
 import { drive } from "./simulation";
 import { scanLocalFolders } from "../../src/sync-manager/folder-sync";
+import { scanVaultChanges } from "../../src/sync-manager/sync-scan";
 
 describe("folder and file operations between devices (folders checked too)", () => {
     afterEach(() => {
@@ -409,5 +415,44 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["Keep.md", "T/", "T/U/"]);
         expect(folders(a)).toEqual(["T", "T/U"]);
         expect(folders(b)).toEqual(["T", "T/U"]);
+    });
+
+    it("a folder deleted here while closed, holding files left out here, stays in the cloud", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B", undefined, { settings: { exclusionPatterns: "T/Excluded/**" } });
+        await a.userCreate("Keep.md", "keep");
+        await a.userCreate("T/Excluded/x.md", "left out on B");
+        await syncAll([a, b]);
+        expect(folders(b)).toEqual(["T"]);
+        // Deleted on B with no vault event (app closed): the scan finds T missing
+        await b.vaultAdapter.remove("T");
+        // Not marked as a folder deleted here (only the push's listing of the cloud
+        // folder would keep it then)
+        const sc = (b as unknown as { ctx: Parameters<typeof scanVaultChanges>[0] & { deletedFolders: Set<string> } }).ctx;
+        await scanVaultChanges(sc);
+        expect([...sc.deletedFolders]).toEqual([]);
+        await sync(b, true);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Keep.md", "T/", "T/Excluded/", "T/Excluded/x.md"]);
+        expect(await a.read("T/Excluded/x.md")).toBe("left out on B");
+    });
+
+    it("a folder holding files left out here, moved into one then deleted, stays in the cloud", async () => {
+        const { make, sync, syncAll, cloud } = await setup();
+        const a = await make("A");
+        const b = await make("B", undefined, { settings: { exclusionPatterns: "X/Excluded/**" } });
+        await a.userCreate("Keep.md", "keep");
+        await a.userCreate("X/n.md", "synced");
+        await a.userCreate("X/Excluded/x.md", "left out on B");
+        await a.ops.createFolder("F");
+        await syncAll([a, b]);
+        await b.ops.rename("X", "F/X");
+        await b.ops.rmdir("F", true);
+        await sync(b);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Keep.md", "X/", "X/Excluded/", "X/Excluded/x.md"]);
+        expect(await a.read("X/Excluded/x.md")).toBe("left out on B");
+        expect(await a.read("X/n.md")).toBe(null);
     });
 });

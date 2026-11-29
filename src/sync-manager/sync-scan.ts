@@ -5,6 +5,7 @@ import {
     shouldNotBeOnRemote,
     shouldIgnore,
     isDeviceExcluded,
+    holdsDeviceExcluded,
 } from "./file-utils";
 import { computeLocalHash } from "./sync-helpers";
 import { mirrorsFolders, scanLocalFolders } from "./folder-sync";
@@ -284,6 +285,12 @@ async function scanFolders(ctx: ScanCtx): Promise<void> {
     const indexed = Object.keys(ctx.index);
     for (const folder of missing) {
         if (indexed.some((p) => p.startsWith(folder + "/"))) continue;
+        // Holding files this device leaves out (not in the index): removed in the
+        // cloud, it would take them from the other devices (as markFolderDeleted)
+        if (holdsDeviceExcluded(ctx, folder, indexed)) {
+            await ctx.log(`[Vault Scan] Folder deleted here holds files this device leaves out: kept in the cloud: ${folder}`, "debug");
+            continue;
+        }
         sc.deletedFolders.add(folder);
         await ctx.log(`[Vault Scan] Folder deleted here: ${folder}`, "debug");
     }
