@@ -237,8 +237,12 @@ export default class VaultSyncer extends Plugin {
         this.settingTab.openAddonPage(addonId, pageId);
     }
 
+    /** The install dialog that is open now: a second request does not stack another one on it */
+    private addonInstallModal: AddonInstallModal | null = null;
+
     public openAddonInstallModal(): void {
-        new AddonInstallModal(
+        if (this.addonInstallModal) return;
+        const modal = new AddonInstallModal(
             this.app,
             (pkg) => this.installAddonPackage(pkg),
             () => {
@@ -254,7 +258,12 @@ export default class VaultSyncer extends Plugin {
                 }
             },
             this.settings.e2eeEnabled,
-        ).open();
+        );
+        modal.onClosed = () => {
+            if (this.addonInstallModal === modal) this.addonInstallModal = null;
+        };
+        this.addonInstallModal = modal;
+        modal.open();
     }
 
     public refreshSettingsUI() {
