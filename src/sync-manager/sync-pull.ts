@@ -2055,7 +2055,8 @@ async function processChangePage(
                                 // Moved or renamed here a moment ago (its folder too), the event
                                 // still on its way: dropping the entry now made the event find no
                                 // synced file, and the moved note went up as a second copy.
-                                failed.push(cloudFile);
+                                // Followed later (retrySkippedRenames), once that is settled.
+                                skippedRenamesOf(ctx).set(cloudFile.id, newPath);
                                 continue;
                             } else {
                                 await ctx.log(
@@ -2445,6 +2446,22 @@ async function retrySkippedRenames(ctx: SyncContext): Promise<void> {
         const oldPath = Object.entries(ctx.index).find(([, e]) => e.fileId === id)?.[0];
         if (!oldPath || oldPath === target || ctx.index[oldPath].pendingMove) {
             m.delete(id);
+            continue;
+        }
+        if (!ctx.dirtyPaths.has(oldPath) && !(await ctx.vault.exists(oldPath))) {
+            // Put off because the note was missing here (see the Changes API rename):
+            // still no event after the wait, so it was not moved here. As for a rename
+            // whose source is gone, the note comes back under the cloud's name.
+            if (await waitForVanishEvent(ctx, oldPath)) continue;
+            const meta = await ctx.adapter.getFileMetadataById(id, target).catch(() => undefined);
+            if (meta === undefined) continue; // unknown now: try again later
+            m.delete(id);
+            delete ctx.index[oldPath];
+            delete ctx.localIndex[oldPath];
+            await ctx.log(`[Changes API] Remote Rename: Source ${oldPath} missing locally. Skipping rename.`, "warn");
+            if (meta) {
+                pendingPullsOf(ctx).set(id, { file: { id: meta.id, path: meta.path, hash: meta.hash, size: meta.size, mtime: meta.mtime }, attempts: 0 });
+            }
             continue;
         }
         if (ctx.dirtyPaths.has(oldPath) || (await ctx.vault.exists(target)) || !(await ctx.vault.exists(oldPath))) continue;

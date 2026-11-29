@@ -2620,8 +2620,19 @@ describe("sync-pull branch coverage - additional edge cases", () => {
         cloud.clearChangeLog();
         cloud.addChangeEntry(uploaded.id!, newPath, uploaded.size, uploaded.hash!);
 
-        // Execute pull via Changes API
+        // Execute pull via Changes API: the first pull waits for a late rename event
         await pullViaChangesAPI(ctx);
+        expect(logs.some((l) => l.message.includes("missing locally"))).toBe(false);
+
+        // No event came within the grace period: the retry gives the rename up
+        const realNow = Date.now;
+        const later = realNow() + 10_000;
+        const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => later);
+        try {
+            await pullViaChangesAPI(ctx);
+        } finally {
+            nowSpy.mockRestore();
+        }
 
         // Verify log about missing source
         const missingSourceLog = logs.find(
@@ -2631,6 +2642,11 @@ describe("sync-pull branch coverage - additional edge cases", () => {
                 l.message.includes("missing locally"),
         );
         expect(missingSourceLog).toBeDefined();
+
+        // The note comes back under the cloud's name
+        await pullViaChangesAPI(ctx);
+        expect(await ctx.vault.exists(newPath)).toBe(true);
+        expect(ctx.index[oldPath]).toBeUndefined();
     });
 
     /**
