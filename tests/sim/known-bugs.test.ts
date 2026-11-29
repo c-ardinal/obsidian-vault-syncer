@@ -1161,6 +1161,13 @@ const FIXED_REGRESSIONS: Case[] = [
         config: { seed: 2299, maxEventDelayMs: 0, network: NET },
         expect: [],
     },
+    {
+        title: "drive folders: a merge records the cloud version it was merged with, so what that version took in is followed",
+        symptom:
+            "A device merged a version whose device had not uploaded its index yet; a device repairing a version replaced earlier then missed that it was merged in and saved a conflict copy",
+        config: { seed: 3075, ...FOLDERS, driveServer: true },
+        expect: [],
+    },
 ];
 
 function configOf(c: Case, name: string): SimConfig {

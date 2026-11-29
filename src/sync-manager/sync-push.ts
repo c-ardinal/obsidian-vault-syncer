@@ -346,6 +346,17 @@ export async function reconcileVanishedAfterUpload(
     return true;
 }
 
+/**
+ * What a merge result we upload was made from: our version, and the cloud version it
+ * was merged with. The latter is the link to what that version took in itself: known
+ * only later (its device's index upload can come after our merge), it was missed, and
+ * a device repairing a version replaced earlier saved a conflict copy of lines since
+ * edited by its author.
+ */
+function mergeOrigins(ours: string, remote: string | undefined): string[] {
+    return [...new Set([ours, remote].filter((h): h is string => !!h).map((h) => h.toLowerCase()))];
+}
+
 /** Upload compressed index + raw backup */
 async function uploadRemoteIndex(ctx: SyncContext, againIfReplaced = true): Promise<void> {
     await saveIndex(ctx);
@@ -1394,7 +1405,7 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                                             // The version our merge was made from (see the plain push)
                                             const mergedFromHash = ctx.localIndex[file.path]?.mergedFrom;
                                             const mergedEntry = {
-                                                ...(mergedFromHash ? { includes: [mergedFromHash] } : {}),
+                                                ...(mergedFromHash ? { includes: mergeOrigins(mergedFromHash, previousAncestorHash) } : {}),
                                                 fileId: mergedUploaded.id,
                                                 mtime: mergedStat?.mtime || Date.now(),
                                                 size: mergedUploaded.size,
@@ -1497,7 +1508,7 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                     // The version our merge was made from (the index upload adds those the
                     // merged remote version carried)
                     const mergedFrom = ctx.localIndex[file.path]?.mergedFrom;
-                    const includes = mergedFrom ? [mergedFrom] : [];
+                    const includes = mergedFrom ? mergeOrigins(mergedFrom, previousAncestorHash) : [];
                     const entry = {
                         fileId: uploaded.id,
                         mtime: file.mtime,
