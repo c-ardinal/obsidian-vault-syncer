@@ -115,7 +115,7 @@ export function noteVacatedFolder(ctx: object, filePath: string): void {
 }
 
 /** Remove the folders a pull left empty (and parents it left empty that way) */
-export async function removeVacatedFolders(ctx: FileUtilsCtx): Promise<void> {
+export async function removeVacatedFolders(ctx: FileUtilsCtx, inCloud?: (folder: string) => boolean): Promise<void> {
     const pending = vacatedFolders.get(ctx);
     if (!pending || pending.size === 0) return;
     vacatedFolders.set(ctx, new Set<string>());
@@ -126,6 +126,8 @@ export async function removeVacatedFolders(ctx: FileUtilsCtx): Promise<void> {
         if (!folder || seen.has(folder)) continue;
         seen.add(folder);
         if (shouldIgnore(ctx, folder)) continue;
+        // Still a folder in the cloud (another note left it, the folder stayed): kept
+        if (inCloud?.(folder)) continue;
         try {
             if (!(await ctx.vault.exists(folder))) continue;
             const { files, folders } = await ctx.vault.list(folder);
@@ -147,6 +149,54 @@ export async function removeVacatedFolders(ctx: FileUtilsCtx): Promise<void> {
             await ctx.log(`[Smart Pull] Could not remove empty folder ${folder}: ${String(e)}`, "debug");
         }
     }
+}
+
+/** Make a folder (and its parents) here for the sync; false when it was there already */
+export async function makeLocalFolder(ctx: FileUtilsCtx, folderPath: string): Promise<boolean> {
+    folderPath = normalizePath(folderPath);
+    if (!folderPath || (await ctx.vault.exists(folderPath))) return false;
+    let currentPath = "";
+    for (const part of folderPath.split("/")) {
+        currentPath += (currentPath ? "/" : "") + part;
+        if (await ctx.vault.exists(currentPath)) continue;
+        noteOwnFolderEvent(ctx, "create", currentPath);
+        try {
+            await ctx.vault.createFolder(currentPath);
+        } catch (e) {
+            takeOwnFolderEvent(ctx, "create", currentPath);
+            if (!(await ctx.vault.exists(currentPath))) throw e;
+        }
+    }
+    return true;
+}
+
+/**
+ * Take a folder away here when nothing but empty folders is inside (those go too,
+ * except the ones `keep` names). False when it holds a file or a kept folder.
+ */
+export async function removeLocalFolderIfEmpty(
+    ctx: FileUtilsCtx,
+    folderPath: string,
+    keep: (path: string) => boolean = () => false,
+): Promise<boolean> {
+    if (!(await ctx.vault.exists(folderPath))) return false;
+    const st = await ctx.vault.stat(folderPath);
+    if (st?.type !== "folder") return false;
+    const { files, folders } = await ctx.vault.list(folderPath);
+    if (files.length > 0) return false;
+    let emptied = true;
+    for (const sub of folders) {
+        if (keep(sub) || !(await removeLocalFolderIfEmpty(ctx, sub, keep))) emptied = false;
+    }
+    if (!emptied) return false;
+    noteOwnFolderEvent(ctx, "delete", folderPath);
+    try {
+        await ctx.vault.rmdir(folderPath, false);
+    } catch (e) {
+        takeOwnFolderEvent(ctx, "delete", folderPath);
+        throw e;
+    }
+    return true;
 }
 
 export async function ensureLocalFolder(ctx: FileUtilsCtx, filePath: string) {

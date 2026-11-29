@@ -7,6 +7,7 @@ import {
     isDeviceExcluded,
 } from "./file-utils";
 import { computeLocalHash } from "./sync-helpers";
+import { mirrorsFolders, scanLocalFolders } from "./folder-sync";
 import { hasDeleteIntent, markRenamed, MISSING_EVENT_GRACE_MS, takeEventsDuringSync } from "./state";
 import { CtxState } from "./context-state";
 import { entryIdentityHash, localIdentityHash } from "./content-identity";
@@ -256,12 +257,35 @@ export async function scanVaultChanges(ctx: ScanCtx): Promise<void> {
             await ctx.log(`[Vault Scan] Unpushed merge: ${path}`, "debug");
         }
 
+        await scanFolders(ctx);
         await pairRenames(ctx, missingPaths, newPaths);
         await holdUnexplainedNewFiles(ctx, missingPaths, newPaths, unreported);
 
         await ctx.log(`[Vault Scan] Completed in ${Date.now() - start}ms`, "debug");
     } catch (e) {
         await ctx.log(`[Vault Scan] Error: ${String(e)}`, "error");
+    }
+}
+
+/**
+ * Folders made or deleted while no vault event reached the sync (app closed): an
+ * empty folder has no file to tell of it. Folders with notes inside are left to
+ * the notes (a missing note's folder is inferred when the push runs).
+ */
+async function scanFolders(ctx: ScanCtx): Promise<void> {
+    const sc = ctx as unknown as SyncContext;
+    if (!ctx.adapter || !mirrorsFolders(sc)) return;
+    const { added, missing } = await scanLocalFolders(sc);
+    for (const folder of added) {
+        if (ctx.dirtyPaths.has(folder)) continue;
+        ctx.dirtyPaths.set(folder, Date.now());
+        await ctx.log(`[Vault Scan] New folder: ${folder}`, "debug");
+    }
+    const indexed = Object.keys(ctx.index);
+    for (const folder of missing) {
+        if (indexed.some((p) => p.startsWith(folder + "/"))) continue;
+        sc.deletedFolders.add(folder);
+        await ctx.log(`[Vault Scan] Folder deleted here: ${folder}`, "debug");
     }
 }
 

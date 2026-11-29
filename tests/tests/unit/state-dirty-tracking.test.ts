@@ -32,7 +32,7 @@ import type { SyncContext } from "../../../src/sync-manager/context";
 
 function createMockCtx(): SyncContext {
     return {
-        vault: {} as any,
+        vault: { getFiles: () => [] } as any,
         settings: {
             exclusionPatterns: "",
             syncAppearance: true,

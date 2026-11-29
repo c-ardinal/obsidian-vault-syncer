@@ -1,3 +1,4 @@
+import { cloudFoldersSnapshot, forgetCloudFolders, noteLocalFolderMove, restoreCloudFolders } from "./folder-sync";
 import { appliedScopeOf, restoreAppliedScope } from "./sync-scope";
 import {
     knownVaultRootOf,
@@ -573,6 +574,7 @@ export async function loadLocalIndex(ctx: StateCtx): Promise<void> {
                 vaultRootId?: unknown;
                 ownDeletions?: unknown;
                 resentAfterFollow?: unknown;
+                cloudFolders?: unknown;
             };
             ctx.localIndex = parsed.index || {};
             ctx.deviceId = parsed.deviceId || "";
@@ -592,6 +594,7 @@ export async function loadLocalIndex(ctx: StateCtx): Promise<void> {
             restoreKnownVaultRoot(ctx, parsed.vaultRootId);
             restoreOwnDeletions(ctx, parsed.ownDeletions);
             restoreResent(ctx, parsed.resentAfterFollow);
+            restoreCloudFolders(ctx, parsed.cloudFolders);
             // The background queue does not survive a restart. Its owed pulls are in
             // pendingPulls (retried by the next sync) and unpushed files are found by
             // the startup scan, so the markers only kept the device "busy" forever.
@@ -817,6 +820,7 @@ export async function saveLocalIndex(ctx: StateCtx, immediate = false): Promise<
             vaultRootId: knownVaultRootOf(ctx),
             ownDeletions: ownDeletionsSnapshot(ctx),
             resentAfterFollow: resentSnapshot(ctx),
+            cloudFolders: cloudFoldersSnapshot(ctx),
         });
         await ctx.vault.write(ctx.localIndexPath, data);
         rememberWritten(ctx);
@@ -830,6 +834,7 @@ export async function resetIndex(ctx: StateCtx): Promise<void> {
     ctx.localIndex = {};
     restorePlainHashVersion(ctx, undefined, true);
     ctx.startPageToken = null;
+    forgetCloudFolders(ctx);
     ctx.adapter.clearDownloadCache?.();
     await saveIndex(ctx);
 }
@@ -1028,6 +1033,17 @@ export function markFolderDeleted(ctx: StateCtx, folderPath: string): void {
     }
 
     const prefix = folderPath + "/";
+    // A folder moved in here and not pushed yet: in the cloud it is still at its old
+    // place, which is what goes now (left as a move, it stayed there for good)
+    for (const [to, from] of [...ctx.pendingFolderMoves]) {
+        if (to !== folderPath && !to.startsWith(prefix)) continue;
+        ctx.pendingFolderMoves.delete(to);
+        ctx.dirtyPaths.delete(to);
+        if (!from.startsWith(prefix) && from !== folderPath && !shouldIgnore(ctx, from)) {
+            ctx.deletedFolders.add(from);
+            void ctx.log(`[Dirty] Marked for deletion (moved here, then deleted): ${from}`, "debug");
+        }
+    }
     for (const path of Object.keys(ctx.index)) {
         if (path.startsWith(prefix) && !shouldIgnore(ctx, path)) {
             setOf(deleteIntents, ctx).add(path);
@@ -1283,8 +1299,33 @@ export function markFolderRenamed(
     const indexed = Object.keys(ctx.index);
     const wholeFolder =
         !holdsDeviceExcluded(ctx, oldFolderPath, indexed) && !holdsDeviceExcluded(ctx, newFolderPath, indexed);
-    if (wholeFolder) {
-        ctx.pendingFolderMoves.set(newFolderPath, oldFolderPath);
+    // Moved again before the first move was pushed: in the cloud the folder (and any
+    // folder moved into it) is still at the first place. A move from the second place
+    // found nothing there and made a new folder, leaving the old one behind (a copy).
+    let cloudSource = oldFolderPath;
+    for (const [to, from] of [...ctx.pendingFolderMoves]) {
+        if (to === oldFolderPath) {
+            ctx.pendingFolderMoves.delete(to);
+            ctx.dirtyPaths.delete(to);
+            cloudSource = from;
+        } else if (to.startsWith(oldPrefix)) {
+            const moved = newPrefix + to.slice(oldPrefix.length);
+            ctx.pendingFolderMoves.delete(to);
+            ctx.pendingFolderMoves.set(moved, from);
+            const at = ctx.dirtyPaths.get(to);
+            ctx.dirtyPaths.delete(to);
+            ctx.dirtyPaths.set(moved, at ?? Date.now());
+        }
+    }
+    noteLocalFolderMove(ctx, oldFolderPath, newFolderPath);
+    // A creation of the old place not pushed yet: done at the new place (pushed
+    // after the rename, it made the folder again at the old place)
+    if (!ctx.index[oldFolderPath]) ctx.dirtyPaths.delete(oldFolderPath);
+    if (wholeFolder && cloudSource === newFolderPath) {
+        // Moved back to where the cloud has it: nothing to move
+        ctx.dirtyPaths.delete(newFolderPath);
+    } else if (wholeFolder) {
+        ctx.pendingFolderMoves.set(newFolderPath, cloudSource);
         ctx.dirtyPaths.set(newFolderPath, Date.now()); // Ensure the folder itself is processed
     }
 
@@ -1306,11 +1347,14 @@ export function markFolderRenamed(
                 continue;
             }
 
-            // インデックスを移行（削除+再追加ではなく Move として追跡）
+            // インデックスを移行（削除+再追加ではなく Move として追跡）。A note moved
+            // here before (not pushed yet) is still at its first place in the cloud:
+            // taken for one moved with the cloud folder, it was never moved there.
+            const cloudPlace = ctx.index[oldPath].pendingMove?.oldPath ?? oldPath;
             ctx.index[newPath] = {
                 ...ctx.index[oldPath],
                 forcePush: true,
-                pendingMove: { oldPath },
+                pendingMove: { oldPath: cloudPlace },
             };
             delete ctx.index[oldPath];
 
@@ -1318,7 +1362,7 @@ export function markFolderRenamed(
                 ctx.localIndex[newPath] = {
                     ...ctx.localIndex[oldPath],
                     forcePush: true,
-                    pendingMove: { oldPath },
+                    pendingMove: { oldPath: cloudPlace },
                 };
                 delete ctx.localIndex[oldPath];
             }
@@ -1341,6 +1385,15 @@ export function markFolderRenamed(
         ctx.dirtyPaths.delete(oldPath);
         if (!shouldIgnore(ctx, newPath)) ctx.dirtyPaths.set(newPath, at);
         void ctx.log(`[Dirty] Marked (folder move, not synced yet): ${oldPath} -> ${newPath}`, "debug");
+    }
+    // A note never synced whose mark a push dropped already: it found the note gone
+    // from the old place before this event came (the vault reports a move a moment
+    // later). Not indexed and not marked, it was never uploaded.
+    for (const file of ctx.vault.getFiles()) {
+        if (!file.path.startsWith(newPrefix) || ctx.index[file.path] || ctx.dirtyPaths.has(file.path)) continue;
+        if (shouldIgnore(ctx, file.path)) continue;
+        ctx.dirtyPaths.set(file.path, Date.now());
+        void ctx.log(`[Dirty] Marked (moved with its folder, never synced): ${file.path}`, "debug");
     }
     persistMove(ctx);
 }

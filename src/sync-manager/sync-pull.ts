@@ -1,3 +1,4 @@
+import { followFolderChanges, knownCloudFolders, reconcileFolderTree, removeFoldersGoneFromCloud } from "./folder-sync";
 import { capabilitiesOf, type CloudChanges, type CloudFile } from "../types/adapter";
 import { noteRecordChange } from "./device-registry";
 import { isQuietCycle, takePeekedChanges } from "./change-peek";
@@ -752,9 +753,18 @@ function buildForbiddenRemoteCleanupTasks(
  */
 export async function smartPull(ctx: SyncContext): Promise<boolean> {
     try {
-        return await pullChanges(ctx);
+        // Folder changes come through the change feed. Without it (first sync of this
+        // device, the feed's cursor lost, an index with no file yet: the pull compares
+        // the file index instead) the folder tree is listed, after the pull took its
+        // cursor: a folder change after the listing is in the feed then.
+        const feedUnused = !ctx.startPageToken || Object.keys(ctx.index).length === 0;
+        const changed = await pullChanges(ctx);
+        await reconcileFolderTree(ctx, feedUnused);
+        return changed;
     } finally {
-        await removeVacatedFolders(ctx);
+        await removeFoldersGoneFromCloud(ctx);
+        const inCloud = knownCloudFolders(ctx);
+        await removeVacatedFolders(ctx, inCloud && ((f) => inCloud.has(ctx.caseInsensitiveFs ? pathKey(f) : f)));
     }
 }
 
@@ -1087,6 +1097,9 @@ export async function pullViaChangesAPI(
     if (!ctx.startPageToken) {
         ctx.startPageToken = await ctx.adapter.getStartPageToken!();
         await saveIndex(ctx);
+        // Folder changes before the new cursor are not in the feed: the tree is listed
+        // after it (a folder made in between is then in both, which is harmless)
+        await reconcileFolderTree(ctx, true);
     }
 
     let hasTotalChanges = false;
@@ -1710,6 +1723,7 @@ async function processChangePage(
     for (const [p, entry] of Object.entries(ctx.index)) {
         if (entry.fileId) localIdToPath.set(entry.fileId, p);
     }
+    await followFolderChanges(ctx, changes);
     changes = [...changes, ...(await notesMovedWithFolders(ctx, changes, localIdToPath))];
 
     // Files this batch moves to a different name. A rename onto a name that one of

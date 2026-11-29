@@ -198,6 +198,32 @@ for (const driveServer of [true, false]) {
     });
 }
 
+// The folder tree as such: empty folders made, moved under other parents, renamed
+// and deleted (with and without notes) while the devices keep editing, on Drive.
+// Each device's folders must match the cloud's, and a moved folder must not stay
+// behind at its old place (a move that behaved like a copy).
+const FOLDER_TREE: Scenario = {
+    ...DEFAULT_CONFIG,
+    name: "drive-folder-tree",
+    profile: "disjoint",
+    devices: 3,
+    actions: 60,
+    binaryRate: 0.1,
+    deletes: true,
+    folderRenames: true,
+    folderOps: true,
+    driveServer: true,
+    network: { minLatencyMs: 5, maxLatencyMs: 800, failureRate: 0.02, lostResponseRate: 0.2 },
+};
+SCENARIOS.push(FOLDER_TREE, {
+    ...FOLDER_TREE,
+    name: "drive-folder-tree-restart",
+    restartRate: 0.06,
+    offlineRate: 0.04,
+    fs: ["linux", "windows", "macos"],
+    network: { minLatencyMs: 20, maxLatencyMs: 1500, failureRate: 0.03, lostResponseRate: 0.3 },
+});
+
 const envInt = (k: string, d: number) => (process.env[k] ? parseInt(process.env[k]!, 10) : d);
 const SEED_COUNT = envInt("SIM_SEEDS", 10);
 const SEED_BASE = envInt("SIM_SEED_BASE", 1);

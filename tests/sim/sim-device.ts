@@ -421,6 +421,37 @@ export class SimDevice {
         return true;
     }
 
+    /** Make an empty folder (and the folders on its way), like "New folder" */
+    async userCreateFolder(path: string): Promise<boolean> {
+        if (await this.vaultAdapter.exists(path)) return false;
+        const parts = path.split("/");
+        for (let i = 1; i <= parts.length; i++) {
+            const cur = parts.slice(0, i).join("/");
+            if (!(await this.vaultAdapter.exists(cur))) await this.ops.createFolder(cur);
+            else if (await this.isFile(cur)) return false;
+        }
+        return true;
+    }
+
+    async isFolder(path: string): Promise<boolean> {
+        return (await this.vaultAdapter.stat(path))?.type === "folder";
+    }
+
+    /** User-visible folders (excludes hidden ones such as .obsidian/) */
+    async userFolders(): Promise<string[]> {
+        const out: string[] = [];
+        const walk = async (dir: string) => {
+            const { folders } = await this.vaultAdapter.list(dir);
+            for (const f of folders) {
+                if (f.split("/").some((part) => part.startsWith("."))) continue;
+                out.push(f);
+                await walk(f);
+            }
+        };
+        await walk("");
+        return out.sort();
+    }
+
     /** Rename a folder (like dragging it in the file explorer) */
     async userRenameFolder(oldPath: string, newPath: string): Promise<boolean> {
         if (await this.isFile(oldPath)) return false;
@@ -428,6 +459,8 @@ export class SimDevice {
         const sameName = (p: string) => p.normalize("NFC").toLowerCase();
         const caseOnly = this.fs !== "linux" && sameName(oldPath) === sameName(newPath) && oldPath !== newPath;
         if (!caseOnly && (await this.vaultAdapter.exists(newPath))) return false;
+        // Into a folder that is there (made first, as in the file explorer)
+        await this.ensureParent(newPath);
         await this.ops.rename(oldPath, newPath);
         return true;
     }
@@ -452,13 +485,18 @@ export class SimDevice {
 
     // ─── Sync ───
 
+    /** Syncs that finished without an error (virtual times), for "had it seen X" checks */
+    readonly completedSyncs: { start: number; end: number }[] = [];
+
     /** Fire-and-forget sync (like a trigger). Errors are recorded, not thrown. */
     startSync(trigger: SyncTrigger = "timer-sync", scanVault = false): Promise<void> {
         this.syncsStarted++;
         const gen = this.generation;
+        const start = Date.now();
         const p = this.sm
             .requestSmartSync(trigger, scanVault)
             .then(async () => {
+                if (gen === this.generation) this.completedSyncs.push({ start, end: Date.now() });
                 if (gen === this.generation && this.afterSync) await this.afterSync(this);
             })
             .catch((e) => {

@@ -34,6 +34,8 @@ export const MUTATING_METHODS = new Set([
     "deleteFile",
     "moveFile",
     "uploadChunk",
+    // Folders made in the cloud (Drive keeps them as items: a change other devices follow)
+    "ensureFoldersExist",
 ]);
 
 export interface NetworkProfile {

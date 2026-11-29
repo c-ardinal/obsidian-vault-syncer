@@ -1,0 +1,379 @@
+import type { SyncContext } from "./context";
+import { CtxState } from "./context-state";
+import { makeLocalFolder, removeLocalFolderIfEmpty, shouldIgnore } from "./file-utils";
+import { pathKey } from "./path-collision";
+import { saveLocalIndex } from "./state";
+
+/**
+ * The folder tree, mirrored between the devices (clouds that keep folders as
+ * items of their own: Google Drive).
+ *
+ * Notes carry their folders with them, but a folder that holds no note did not
+ * sync at all: an empty folder made on one device never reached the others, a
+ * folder renamed or moved stayed at its old place too (looked like a copy), and
+ * a deleted folder stayed elsewhere as an empty shell.
+ *
+ * This device remembers the vault's cloud folders by id (`known`: id -> path).
+ * That is the common base of a three-way comparison:
+ *  - a cloud folder whose id is new, or whose path changed, is made here (a
+ *    rename or move also takes the old place away here, once empty);
+ *  - a known folder gone from the cloud is taken away here, once empty
+ *    (`gone`, after the notes inside were pulled away);
+ *  - a folder here that the cloud does not have and that is not known was made
+ *    here: the push creates it (scan, vault event);
+ *  - a known folder no longer here was deleted here: the push deletes it.
+ *
+ * Folders are only taken away when empty: a note still inside (not synced yet)
+ * keeps its folder, and the push brings the folder back to the cloud with it.
+ * Both maps are saved with the local index. Until the first listing
+ * (`known` undefined) nothing is mirrored.
+ */
+interface FolderState {
+    known: Map<string, string>;
+    /**
+     * Places of folders that left the cloud (deleted, renamed, moved), taken away
+     * here once empty: path -> id of the folder moved away ("" when deleted)
+     */
+    gone: Map<string, string>;
+    /** Folder moves here not pushed yet: new path -> id of the cloud folder moved */
+    moves: Map<string, string>;
+    /**
+     * Folders no longer known at their path, another one found there (id -> path):
+     * deleted in the cloud, or moved away and not pulled yet. Followed from there
+     * when they arrive elsewhere.
+     */
+    displaced: Map<string, string>;
+    /** Changed since the local index was last saved (not saved itself) */
+    changed?: boolean;
+}
+
+const state = new CtxState<FolderState>("cloudFolders", "Cloud folders of the vault (id -> path) and folders to take away here");
+
+/** Whether this cloud keeps folders as items (the folder tree is mirrored) */
+export function mirrorsFolders(ctx: Pick<SyncContext, "adapter">): boolean {
+    return typeof ctx.adapter.listFolders === "function";
+}
+
+/** Folders outside the sync: hidden ones (config folder) and those left out by settings */
+function outOfScope(ctx: SyncContext, path: string): boolean {
+    return path.split("/").some((part) => part.startsWith(".")) || shouldIgnore(ctx, path);
+}
+
+export function restoreCloudFolders(ctx: object, saved: unknown): void {
+    const s = saved as { known?: unknown; gone?: unknown } | undefined;
+    if (!s || typeof s !== "object" || !s.known || typeof s.known !== "object") {
+        state.delete(ctx);
+        return;
+    }
+    const known = new Map<string, string>();
+    for (const [id, path] of Object.entries(s.known as Record<string, unknown>)) {
+        if (typeof path === "string" && path) known.set(id, path);
+    }
+    const gone = new Map<string, string>();
+    if (s.gone && typeof s.gone === "object") {
+        for (const [path, id] of Object.entries(s.gone as Record<string, unknown>)) if (typeof id === "string") gone.set(path, id);
+    }
+    const moves = new Map<string, string>();
+    const savedMoves = (s as { moves?: unknown }).moves;
+    if (savedMoves && typeof savedMoves === "object") {
+        for (const [to, id] of Object.entries(savedMoves as Record<string, unknown>)) if (typeof id === "string") moves.set(to, id);
+    }
+    const displaced = new Map<string, string>();
+    const savedDisplaced = (s as { displaced?: unknown }).displaced;
+    if (savedDisplaced && typeof savedDisplaced === "object") {
+        for (const [id, path] of Object.entries(savedDisplaced as Record<string, unknown>)) if (typeof path === "string") displaced.set(id, path);
+    }
+    state.set(ctx, { known, gone, moves, displaced });
+}
+
+export function cloudFoldersSnapshot(
+    ctx: object,
+):
+    | { known: Record<string, string>; gone: Record<string, string>; moves: Record<string, string>; displaced: Record<string, string> }
+    | undefined {
+    const s = state.get(ctx);
+    if (!s) return undefined;
+    const pending = (ctx as { pendingFolderMoves?: Map<string, string> }).pendingFolderMoves;
+    for (const to of [...s.moves.keys()]) if (!pending?.has(to)) s.moves.delete(to);
+    return { known: Object.fromEntries(s.known), gone: Object.fromEntries(s.gone), moves: Object.fromEntries(s.moves), displaced: Object.fromEntries(s.displaced) };
+}
+
+/**
+ * A folder moved here (vault event): remember which cloud folder it is, the one
+ * known at the old place now. The push moves that folder, by its id.
+ */
+export function noteLocalFolderMove(ctx: object, oldPath: string, newPath: string): void {
+    const s = state.get(ctx);
+    if (!s) return;
+    const carried = s.moves.get(oldPath);
+    s.moves.delete(oldPath);
+    // A place the cloud folder just left (made at its new place by a pull, the old
+    // one not taken away yet): the same folder, moved again here. Made new at the
+    // new place it was a copy of the folder moved by the other device.
+    const id = carried ?? [...s.known].find(([, p]) => p === oldPath)?.[0] ?? (s.gone.get(oldPath) || undefined);
+    if (id) s.moves.set(newPath, id);
+    // Folders moved earlier into the moved folder move along
+    for (const [to, sub] of [...s.moves]) {
+        if (to.startsWith(oldPath + "/")) {
+            s.moves.delete(to);
+            s.moves.set(newPath + to.slice(oldPath.length), sub);
+        }
+    }
+}
+
+/**
+ * Whether this device knows the cloud folder `id` at `path` (undefined: no folder
+ * tree known). A folder deleted here is removed in the cloud only when it is the
+ * one known there: a folder another device moved or made there since is another.
+ */
+export function knowsCloudFolderAt(ctx: SyncContext, id: string, path: string): boolean | undefined {
+    const s = state.get(ctx);
+    if (!s) return undefined;
+    const at = s.known.get(id);
+    return at !== undefined && keyOf(ctx, at) === keyOf(ctx, path);
+}
+
+/** The cloud folder a pending folder move here takes (see noteLocalFolderMove) */
+export function movedFolderId(ctx: object, newPath: string): string | undefined {
+    return state.get(ctx)?.moves.get(newPath);
+}
+
+/** Forget the folder tree (the indexes were reset): the next sync lists it anew */
+export function forgetCloudFolders(ctx: object): void {
+    state.delete(ctx);
+}
+
+function keyOf(ctx: SyncContext, path: string): string {
+    return ctx.caseInsensitiveFs ? pathKey(path) : path;
+}
+
+/** Paths of the cloud folders this device knows (undefined: not listed yet) */
+export function knownCloudFolders(ctx: SyncContext): Set<string> | undefined {
+    const s = state.get(ctx);
+    if (!s) return undefined;
+    return new Set([...s.known.values()].map((p) => keyOf(ctx, p)));
+}
+
+/** The known cloud folders inside a folder (any depth) */
+export function knownCloudFoldersUnder(ctx: SyncContext, folder: string): string[] {
+    const s = state.get(ctx);
+    if (!s) return [];
+    return [...s.known.values()].filter((p) => p.startsWith(folder + "/"));
+}
+
+/** Whether a local change waits to be pushed for this folder or one around it */
+function localChangePending(ctx: SyncContext, path: string): boolean {
+    const under = (p: string) => p === path || p.startsWith(path + "/") || path.startsWith(p + "/");
+    for (const p of ctx.deletedFolders) if (under(p)) return true;
+    for (const [to, from] of ctx.pendingFolderMoves) if (under(from) || to === path) return true;
+    return false;
+}
+
+/** A cloud folder is at `path` (new id, or an id known at another path) */
+async function arrive(ctx: SyncContext, s: FolderState, id: string, path: string): Promise<boolean> {
+    if (s.known.get(id) === path) return false;
+    const before = s.known.get(id) ?? s.displaced.get(id);
+    s.displaced.delete(id);
+    /** [id, new path, old path] of the known folders inside, moved with it */
+    const moved: [string, string, string][] = [];
+    if (before) {
+        // Folders known under the old place moved with it (Drive reports the top one only)
+        for (const [subId, subPath] of s.known) {
+            if (subId !== id && subPath.startsWith(before + "/")) {
+                moved.push([subId, path + subPath.slice(before.length), subPath]);
+            }
+        }
+    }
+    const places: [string, string][] = [[id, path], ...moved.map(([i, p]): [string, string] => [i, p])];
+    for (const [, p] of places) {
+        if (outOfScope(ctx, p) || localChangePending(ctx, p)) continue;
+        // Made first, then known: an app killed in between finds a folder it does not
+        // know (pushed again, a no-op), never a known one missing (deleted in the cloud)
+        if (await makeLocalFolder(ctx, p)) await ctx.log(`[Folders] Made folder from the cloud: ${p}`, "debug");
+    }
+    s.changed = true;
+    for (const [subId, p] of places) {
+        // One cloud folder per path: another one known there was deleted in the
+        // cloud, or moved away (not pulled yet). Kept, a move here took it and made
+        // a new folder. Followed from here should it arrive elsewhere.
+        for (const [other, at] of [...s.known]) {
+            if (other !== subId && keyOf(ctx, at) === keyOf(ctx, p)) {
+                s.known.delete(other);
+                s.displaced.set(other, at);
+            }
+        }
+        s.known.set(subId, p);
+        s.gone.delete(p);
+    }
+    const left = new Map<string, string>([[before ?? "", id], ...moved.map(([i, , o]): [string, string] => [o, i])]);
+    // The old places go (each one: a folder kept for a note still to push there
+    // does not keep the empty folders inside it). A creation of the old place not
+    // pushed yet (it failed) is done: pushed now it brought the folder back there.
+    if (before && keyOf(ctx, before) !== keyOf(ctx, path)) {
+        for (const old of [before, ...moved.map(([, , o]) => o)]) {
+            s.gone.set(old, left.get(old) ?? "");
+            ctx.dirtyPaths.delete(old);
+            // Inside a folder moved here (not pushed yet): here it is at the moved
+            // place. Left there, it stayed as a copy of the folder made at its new place.
+            for (const [to, from] of ctx.pendingFolderMoves) {
+                if (old.startsWith(from + "/")) s.gone.set(to + old.slice(from.length), left.get(old) ?? "");
+            }
+        }
+    }
+    return true;
+}
+
+/** A folder this device deleted in the cloud (with the folders inside): no longer known */
+export function forgetFolderInCloud(ctx: SyncContext, id: string): void {
+    const s = state.get(ctx);
+    const path = s?.known.get(id);
+    if (!s || path === undefined) return;
+    for (const [subId, subPath] of [...s.known]) {
+        if (subId === id || subPath.startsWith(path + "/")) s.known.delete(subId);
+    }
+}
+
+/**
+ * Folders this device made, found or moved in the cloud (path -> id), known from
+ * now on. A folder known at another place was moved (by this push, or by another
+ * device and found here by its new name): followed as when the change feed tells.
+ */
+export async function noteFoldersInCloud(ctx: SyncContext, ids: Record<string, string> | void): Promise<void> {
+    const s = state.get(ctx);
+    if (!s || !ids) return;
+    const byDepth = Object.entries(ids).sort((a, b) => a[0].split("/").length - b[0].split("/").length);
+    for (const [path, id] of byDepth) {
+        if (path) await arrive(ctx, s, id, path);
+    }
+    await saveIfChanged(ctx, s);
+}
+
+/** A known cloud folder (and the known folders inside it) left the cloud */
+function leave(s: FolderState, id: string): void {
+    s.displaced.delete(id);
+    const path = s.known.get(id);
+    if (path === undefined) return;
+    for (const [subId, subPath] of [...s.known]) {
+        if (subId === id || subPath.startsWith(path + "/")) {
+            s.known.delete(subId);
+            s.gone.set(subPath, "");
+        }
+    }
+}
+
+/**
+ * Follow the folder changes of one page of the change feed. Folders arriving are
+ * made here right away (the notes of the page then move into them); folders
+ * leaving are taken away by removeFoldersGoneFromCloud at the end of the pull.
+ */
+export async function followFolderChanges(
+    ctx: SyncContext,
+    changes: ReadonlyArray<{ fileId: string; removed?: boolean; file?: { id: string; path: string; kind: string } }>,
+): Promise<void> {
+    const s = state.get(ctx);
+    if (!s) return;
+    for (const change of changes) {
+        if (change.removed || !change.file) leave(s, change.fileId);
+        else if (change.file.kind === "folder" && change.file.path) await arrive(ctx, s, change.file.id, change.file.path);
+    }
+    await saveIfChanged(ctx, s);
+}
+
+/**
+ * Saved right away when folders were made here: an app killed before the next save
+ * found folders it did not know, took them for new ones and made them again in the
+ * cloud, where another device had moved them meanwhile (a copy at the old place).
+ */
+async function saveIfChanged(ctx: SyncContext, s: FolderState): Promise<void> {
+    if (!s.changed) return;
+    s.changed = false;
+    await saveLocalIndex(ctx, true);
+}
+
+/**
+ * Compare the cloud's whole folder tree with the one known here (first sync of
+ * this device, or after the change feed was lost). Without a known tree every
+ * cloud folder is new here.
+ */
+export async function reconcileFolderTree(ctx: SyncContext, force = false): Promise<void> {
+    if (!mirrorsFolders(ctx)) return;
+    if (state.get(ctx) && !force) return;
+    const listed = await ctx.adapter.listFolders!();
+    const s = state.get(ctx) ?? { known: new Map<string, string>(), gone: new Map<string, string>(), moves: new Map<string, string>(), displaced: new Map<string, string>() };
+    const ids = new Set(listed.map((f) => f.id));
+    for (const id of [...s.known.keys()]) if (!ids.has(id)) leave(s, id);
+    for (const id of [...s.displaced.keys()]) if (!ids.has(id)) s.displaced.delete(id);
+    // Parents first: a moved parent carries its known subfolders with it
+    for (const f of [...listed].sort((a, b) => a.path.split("/").length - b.path.split("/").length)) {
+        await arrive(ctx, s, f.id, f.path);
+    }
+    state.set(ctx, s);
+    s.changed = true;
+    await saveIfChanged(ctx, s);
+    await ctx.log(`[Folders] Cloud folder tree listed: ${s.known.size} folder(s)`, "debug");
+}
+
+/**
+ * Take away the folders that left the cloud, once the pull took their notes
+ * away. A folder still holding a file stays (with the folders on its way to it).
+ */
+export async function removeFoldersGoneFromCloud(ctx: SyncContext): Promise<void> {
+    const s = state.get(ctx);
+    if (!s || s.gone.size === 0) return;
+    const still = new Set([...s.known.values()].map((p) => keyOf(ctx, p)));
+    // Waiting on a change here (a move or a new folder to push): looked at again later
+    const waits = (p: string) => ctx.dirtyPaths.has(p) || localChangePending(ctx, p);
+    const keep = (p: string) => still.has(keyOf(ctx, p)) || outOfScope(ctx, p) || waits(p);
+    for (const path of [...s.gone.keys()].sort((a, b) => b.length - a.length)) {
+        if (waits(path) && !still.has(keyOf(ctx, path))) continue;
+        if (keep(path)) {
+            s.gone.delete(path);
+            continue;
+        }
+        try {
+            if (await removeLocalFolderIfEmpty(ctx, path, keep)) {
+                await ctx.log(`[Folders] Removed folder that left the cloud: ${path}`, "debug");
+            }
+            // Still holding a file (a note to push, or one a later pull takes
+            // away): looked at again then. Forgotten now, it stayed here for good
+            // once the note went (renamed away by another device), or a scan took
+            // it for a new folder.
+            if (!(await ctx.vault.exists(path))) s.gone.delete(path);
+        } catch (e) {
+            s.gone.delete(path);
+            await ctx.log(`[Folders] Could not remove folder ${path}: ${String(e)}`, "debug");
+        }
+    }
+}
+
+/** Whether a folder found here is gone from the cloud but not taken away yet */
+export function leftTheCloud(ctx: SyncContext, path: string): boolean {
+    const s = state.get(ctx);
+    return !!s && [...s.gone.keys()].some((g) => keyOf(ctx, g) === keyOf(ctx, path));
+}
+
+/**
+ * The folders of this vault (in the sync), compared with the known cloud tree:
+ * new here (not known, push creates them) and known but no longer here (deleted
+ * while the app did not see it, push deletes them).
+ */
+export async function scanLocalFolders(ctx: SyncContext): Promise<{ added: string[]; missing: string[] }> {
+    const s = state.get(ctx);
+    if (!s || !mirrorsFolders(ctx)) return { added: [], missing: [] };
+    const local = new Map<string, string>();
+    const walk = async (dir: string) => {
+        const { folders } = await ctx.vault.list(dir);
+        for (const f of folders) {
+            if (outOfScope(ctx, f)) continue;
+            local.set(keyOf(ctx, f), f);
+            await walk(f);
+        }
+    };
+    await walk("");
+    const known = new Set([...s.known.values()].map((p) => keyOf(ctx, p)));
+    const added = [...local.entries()].filter(([k, p]) => !known.has(k) && !leftTheCloud(ctx, p)).map(([, p]) => p);
+    const missing = [...s.known.values()].filter(
+        (p) => !outOfScope(ctx, p) && !local.has(keyOf(ctx, p)) && !localChangePending(ctx, p),
+    );
+    return { added, missing };
+}

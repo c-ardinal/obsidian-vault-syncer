@@ -123,6 +123,14 @@ export class FakeDriveServer {
         return null;
     }
 
+    /** Like Drive: a parent that is gone (deleted meanwhile, maybe by another device) is a 404 */
+    private parentMissing(parents: unknown): Response | null {
+        for (const id of Array.isArray(parents) ? parents : []) {
+            if (id !== "root" && !this.items.has(id)) return this.error(404, `File not found: ${id}.`);
+        }
+        return null;
+    }
+
     private createItem(meta: {
         id?: string;
         name?: string;
@@ -235,7 +243,7 @@ export class FakeDriveServer {
                     await this.bodyBytes(init),
                     this.header(init, "Content-Type") || "",
                 );
-                const taken = fileId ? null : this.idTaken(meta);
+                const taken = fileId ? null : (this.idTaken(meta) ?? this.parentMissing(meta.parents));
                 if (taken) return taken;
                 const item = fileId ? this.items.get(fileId)! : this.createItem(meta);
                 if (fileId && typeof meta.name === "string") item.name = meta.name;
@@ -244,9 +252,12 @@ export class FakeDriveServer {
             }
             if (qs.get("uploadType") === "resumable") {
                 const sid = this.newId("s");
+                const metadata = JSON.parse(new TextDecoder().decode(await this.bodyBytes(init)));
+                const gone = fileId ? null : this.parentMissing(metadata.parents);
+                if (gone) return gone;
                 this.sessions.set(sid, {
                     fileId,
-                    metadata: JSON.parse(new TextDecoder().decode(await this.bodyBytes(init))),
+                    metadata,
                     total: Number(this.header(init, "X-Upload-Content-Length")),
                     received: [],
                     receivedBytes: 0,
@@ -280,7 +291,7 @@ export class FakeDriveServer {
                 parents?: string[];
                 appProperties?: Record<string, string>;
             };
-            const taken = this.idTaken(meta);
+            const taken = this.idTaken(meta) ?? this.parentMissing(meta.parents);
             if (taken) return taken;
             const item = this.createItem({
                 id: meta.id,
@@ -304,7 +315,7 @@ export class FakeDriveServer {
         if (p === "/drive/v3/files") {
             if (method === "POST") {
                 const meta = JSON.parse(new TextDecoder().decode(await this.bodyBytes(init)));
-                const taken = this.idTaken(meta);
+                const taken = this.idTaken(meta) ?? this.parentMissing(meta.parents);
                 if (taken) return taken;
                 const item = this.createItem(meta);
                 this.record(item.id);
@@ -329,6 +340,8 @@ export class FakeDriveServer {
             if (method === "PATCH") {
                 const add = qs.get("addParents");
                 const rem = qs.get("removeParents");
+                const gone = add ? this.parentMissing([add]) : null;
+                if (gone) return gone;
                 if (rem) item.parents = item.parents.filter((x) => x !== rem);
                 if (add && !item.parents.includes(add)) item.parents.push(add);
                 const bytes = await this.bodyBytes(init);
@@ -380,6 +393,8 @@ export class FakeDriveServer {
             all.set(c, pos);
             pos += c.byteLength;
         }
+        const gone = s.fileId ? null : this.parentMissing(s.metadata.parents);
+        if (gone) return gone;
         const item = s.fileId ? this.items.get(s.fileId) : this.createItem(s.metadata);
         if (!item) return this.error(404, "File not found");
         s.doneId = item.id;

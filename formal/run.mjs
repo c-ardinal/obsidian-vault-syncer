@@ -42,6 +42,13 @@ const RUNS = [
     { spec: "SyncProtocol", cfg: "SyncProtocolNoLock", expect: "pass" },
     { spec: "SyncProtocol", cfg: "SyncProtocolNoCheck", expect: ["NoLostEdit"] },
     { spec: "SyncProtocol", cfg: "SyncProtocolLock", expect: ["LockExclusive"] },
+    { spec: "FolderTree", cfg: "FolderTree", expect: "pass" },
+    { spec: "FolderTree", cfg: "FolderTree3", expect: "pass" },
+    { spec: "FolderTree", cfg: "FolderTreeNoLeft", expect: ["NoCopyInCloud"] },
+    { spec: "FolderTree", cfg: "FolderTreeNoById", expect: ["NoCopyInCloud"] },
+    { spec: "FolderTree", cfg: "FolderTreeNoOneId", expect: ["NoCopyInCloud"] },
+    { spec: "FolderTree", cfg: "FolderTreeNoList", expect: ["Converged", "NoCopyInCloud"] },
+    { spec: "FolderTree", cfg: "FolderTreeNoBase", expect: ["Converged", "NoCopyInCloud"] },
 ];
 
 const here = dirname(fileURLToPath(import.meta.url));
