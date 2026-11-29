@@ -746,7 +746,18 @@ function writeJournal(ctx: StateCtx): Promise<void> {
     return w.queued;
 }
 
+/**
+ * Note the versions this device uploaded (see LocalFileIndex pushedHash).
+ * Called before the index goes to the disk.
+ */
+function notePushedVersions(ctx: StateCtx): void {
+    for (const e of Object.values(ctx.localIndex)) {
+        if (e.lastAction === "push" && e.hash && e.pushedHash !== e.hash) e.pushedHash = e.hash;
+    }
+}
+
 async function writeJournalNow(ctx: StateCtx): Promise<void> {
+    notePushedVersions(ctx);
     const j = journalOf(ctx);
     const changed: Record<string, unknown> = {};
     let n = 0;
@@ -802,6 +813,7 @@ export async function saveLocalIndex(ctx: StateCtx, immediate = false): Promise<
     s.localIndexDirty = false;
     s.skippedLocalIndexSaves = 0;
     const j = journalOf(ctx);
+    notePushedVersions(ctx);
     try {
         j.seq++;
         const data = JSON.stringify({

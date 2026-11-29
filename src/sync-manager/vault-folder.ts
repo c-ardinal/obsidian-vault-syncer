@@ -400,6 +400,14 @@ export async function rebaseOntoVaultFolder(
 ): Promise<RebaseResult> {
     const count: RebaseResult = { same: 0, changed: 0, deleted: 0, dropped: 0, deletedHere: [], lateHere: [], resent: [], deletedLate: [], unsure: [] };
     const paths = new Set([...Object.keys(ctx.localIndex), ...Object.keys(ctx.index)]);
+    /**
+     * The version this device holds of a note is its own upload: it may have
+     * reached the old folder after the conversion read it. (No clock tells: the
+     * clocks of two devices may differ by any amount. A version the vault does
+     * not hold may as well be an older one another device replaced meanwhile;
+     * then the copy kept of it is one too many, never one too few.)
+     */
+    const mayHaveSentLate = (e: LocalFileIndex[string] | undefined): boolean => !!e?.hash && e.pushedHash === e.hash;
     for (const path of paths) {
         const old = ctx.localIndex[path] ?? ctx.index[path];
         // A note renamed here and not yet on the cloud: its cloud file is still under the old name
@@ -444,7 +452,10 @@ export async function rebaseOntoVaultFolder(
         // folder tells: its file still holds this device's version in the second case.
         const mine = old.hash?.toLowerCase();
         const lateKnown = !base.cleaned || base.skipped?.[from ?? path]?.toLowerCase() === mine;
-        if (!same && base.scan && lateKnown && mine && old.fileId && base.scan[from ?? path]?.toLowerCase() !== mine) {
+        // (The old folder is deleted while a sync of this device may still send:
+        // what arrived right before that is in no record, only the time tells)
+        const sentLate = mayHaveSentLate(ctx.localIndex[path]);
+        if (!same && base.scan && (lateKnown || sentLate) && mine && old.fileId && base.scan[from ?? path]?.toLowerCase() !== mine) {
             const there = (await oldVersionNow(old.fileId))?.toLowerCase() ?? null;
             // The late version is an edit of what the conversion read. When the vault
             // still holds exactly that, the content here goes up as an edit of it.
@@ -470,7 +481,11 @@ export async function rebaseOntoVaultFolder(
             // The vault holds another version by now (the two are concurrent), or the
             // old folder is gone before its late pushes were brought over: an
             // untouched file here would be replaced by the vault's without a trace
-            if ((there === mine || there === null) && (await localContent(path)) === lastSynced) count.unsure.push(path);
+            // (Gone from the old folder: only a device that synced while the conversion
+            // ran may hold a version pushed too late; any other holds an older one)
+            if ((there === mine || (there === null && sentLate)) && (await localContent(path)) === lastSynced) {
+                count.unsure.push(path);
+            }
         }
         // The version this device last synced, as the conversion uploaded it: the
         // base of an edit made here since (the merge finds it in the new file's
@@ -495,18 +510,22 @@ export async function rebaseOntoVaultFolder(
         else count.changed++;
     }
     // The conversion converted a file this device had deleted (the deletion
-    // reached the old folder after it was read). The vault still holds that very
-    // version, and the note has not come back here: the deletion stands.
+    // reached the old folder after it was read, possibly right before the old
+    // folder was deleted). The vault still holds that very version: the
+    // deletion stands. A note of that name created here since is an edit of it.
     const own = ownDeletions.get(ctx) ?? {};
-    for (const [path, oldId] of Object.entries(base.cleaned ? {} : (base.ids ?? {}))) {
+    for (const [path, oldId] of Object.entries(base.ids ?? {})) {
         const deleted = own[oldId];
         const now = remote[path];
         if (!deleted || deleted.path !== path || !now?.fileId || ctx.localIndex[path] || ctx.index[path]) continue;
         if (now.plainHash !== deleted.plain || base.paths[path] !== deleted.plain) continue;
-        if ((await localContent(path)) !== undefined) continue;
+        // (Cleaned up: a deletion that arrived before the cleanup read the old
+        // folder took the note from the vault; one that still finds it there
+        // landed right before the old folder was deleted)
         ctx.index[path] = { ...now };
         ctx.localIndex[path] = { ...now, lastAction: "pull" };
-        count.deletedLate.push(path);
+        if ((await localContent(path)) !== undefined) count.lateHere.push(path);
+        else count.deletedLate.push(path);
     }
     return count;
 }

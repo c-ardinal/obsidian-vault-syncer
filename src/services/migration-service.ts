@@ -4,6 +4,8 @@ import { ICryptoEngine } from "../encryption/interfaces";
 import { converterAmong, MIGRATION_LOCK_FILENAME, MIGRATION_LOCK_STALE_MS, VaultLockService } from "./vault-lock-service";
 import type { LocalFileIndex } from "../sync-manager/types";
 import { EncryptedAdapter } from "../encryption/encrypted-adapter";
+import { DecryptionError } from "../encryption/errors";
+import { trashAdapterOf } from "../sync-manager/remote-trash";
 import {
     getLocalFiles,
     shouldIgnore,
@@ -27,20 +29,10 @@ interface MigrationProgress {
     fileName: string;
 }
 
-/**
- * How long the old folder is kept after the swap. A sync another device started
- * before the migration lock appeared can still push into the old folder after
- * the catch-up read it; such a cycle ends well within this time, and later
- * cycles stop at the migration lock that stays in the old folder.
- */
-export const BACKUP_CLEANUP_GRACE_MS = 60 * 60 * 1000;
-
 /** The old folder kept after a conversion, and what the catch-up read from it */
 export interface PendingBackupCleanup {
     backupName: string;
     backupId: string;
-    /** Not before this time (ms) */
-    notBefore: number;
     /** Cloud hash of each file of the old folder when the catch-up read it */
     scan: Record<string, string>;
     /**
@@ -54,6 +46,10 @@ export interface PendingBackupCleanup {
     converted?: Record<string, { id: string; hash: string }>;
     /** Late versions the cleanup could not bring in (ConversionBase.skipped) */
     skipped?: Record<string, string>;
+    /** The old folder is gone, the trash still holds copies made before the conversion (see convertTrash) */
+    trashPending?: boolean;
+    /** Copies in the trash already converted, whose old file is still to delete: old id -> new id */
+    trashDone?: Record<string, string>;
     /**
      * Late versions the cleanup took into this device's vault, not yet on the
      * cloud: path -> content hash. The cleanup is finished only once the sync has
@@ -591,7 +587,8 @@ export class MigrationService {
     }
 
     /**
-     * Once the grace time after a conversion has passed: bring in what other
+     * After a conversion whose old folder was kept (something arrived in it
+     * after the catch-up read it, or the deletion failed): bring in what other
      * devices pushed into the old folder after the catch-up read it, then delete
      * the old folder. Called before a sync; the files it changes here are marked
      * so that this sync takes them to the converted vault (merging with whatever
@@ -600,14 +597,15 @@ export class MigrationService {
     async finishBackupCleanup(): Promise<void> {
         if (this.cleanupRunning || this.isMigrating || this.ctx.syncState !== "IDLE") return;
         const rec = await this.loadPendingCleanup();
-        if (!rec || Date.now() < rec.notBefore) return;
+        if (!rec) return;
         this.cleanupRunning = true;
         try {
             const appRootId = await this.baseAdapter.getAppRootId();
             const folderId = await this.lockService.getFolderId(rec.backupName, appRootId);
             if (folderId !== rec.backupId) {
-                // Removed (or replaced) by hand: nothing left to bring in
-                await this.savePendingCleanup(null);
+                // Deleted already (the trash is what may be left to do), or removed
+                // or replaced by hand: nothing left to bring in
+                await this.afterOldFolderGone();
                 return;
             }
             const backup = this.baseAdapter.cloneWithNewVaultName(rec.backupName);
@@ -726,7 +724,7 @@ export class MigrationService {
                 "maintenance",
             );
             await this.ctx.log(`[Migration] Deleted backup folder: ${rec.backupName}`, "info");
-            await this.savePendingCleanup(null);
+            await this.afterOldFolderGone();
             await this.ctx.notify("noticeBackupDeleted");
         } catch (e) {
             await this.ctx.log(`[Migration] Backup folder cleanup failed (retried later): ${String(e)}`, "warn");
@@ -895,7 +893,6 @@ export class MigrationService {
                 await this.savePendingCleanup({
                     backupName,
                     backupId: originalId,
-                    notBefore: soleDevice ? Date.now() : Date.now() + BACKUP_CLEANUP_GRACE_MS,
                     scan: this.scan,
                     base: this.scanBase,
                     ids: this.scanIds,
@@ -952,13 +949,16 @@ export class MigrationService {
             throw error; // Re-throw to signal migration failure
         }
 
-        // No other device syncs this vault: nothing can still be pushed into the
-        // old folder, so it is deleted at once. Otherwise it is deleted later
-        // (finishBackupCleanup): a sync another device started before the
-        // migration lock existed may still push into it.
+        // The old folder holds the whole vault unencrypted: it is deleted at once.
+        // Only when another device pushed into it after the catch-up read it (a
+        // sync it started before the migration lock existed), it stays until the
+        // next sync here has brought that in (finishBackupCleanup). A push that
+        // arrives after the deletion fails, and its device sends it again once it
+        // has followed; one that lands right before it stays on its device as a
+        // copy (see rebaseOntoVaultFolder).
         if (originalId) {
             let deleted = false;
-            if (soleDevice) {
+            if (soleDevice || (await this.oldFolderUnchanged(backupName))) {
                 try {
                     await remoteDeletionOf(this.ctx).remove(
                         this.baseAdapter,
@@ -974,8 +974,8 @@ export class MigrationService {
                     );
                 }
             }
-            if (deleted) await this.savePendingCleanup(null).catch(() => {});
-            else backupKept = !soleDevice;
+            if (deleted) await this.afterOldFolderGone();
+            else backupKept = true;
         }
 
         // The device's indexes describe the converted vault from here on
@@ -1004,6 +1004,110 @@ export class MigrationService {
         this.currentProgress = null;
         // Otherwise the folder left on the cloud looks like a failed deletion
         if (backupKept) await this.ctx.notify("noticeBackupKept");
+    }
+
+    /**
+     * The old folder is gone: the copies the trash holds from before the
+     * conversion are converted too, and the record of the old folder goes once
+     * that is done. Kept (trashPending) for the next sync otherwise.
+     */
+    private async afterOldFolderGone(): Promise<void> {
+        if (await this.convertTrash()) {
+            await this.savePendingCleanup(null).catch(() => {});
+            return;
+        }
+        const rec = await this.loadPendingCleanup();
+        if (rec && !rec.trashPending) await this.savePendingCleanup({ ...rec, trashPending: true }).catch(() => {});
+    }
+
+    /**
+     * The cloud trash keeps copies of the files deleted before the conversion as
+     * they were stored then (see remote-trash): not converted, and a restore
+     * would put them into the converted vault so. Each such copy is replaced by a
+     * converted one, made as a new file: an upload over the old file would keep
+     * its earlier content in the cloud's revision history. A copy that reads as
+     * converted already is left alone, so this can run again after a failure.
+     * Runs once the old folder is gone: no copy of it can reach the trash after
+     * that. Returns false when a copy could not be converted.
+     */
+    private async convertTrash(): Promise<boolean> {
+        const trash = trashAdapterOf(this.baseAdapter);
+        if (!trash) return true;
+        let files;
+        try {
+            files = (await trash.listFiles()).filter((f) => f.kind === "file");
+        } catch (e) {
+            await this.ctx.log(`[Migration] The trash could not be listed: ${String(e)}`, "warn");
+            return false;
+        }
+        const converted = new EncryptedAdapter(trash, this.engine, 0);
+        let ok = true;
+        let count = 0;
+        // (A retry after a failed deletion finds the converted copy made before:
+        // the old file is only deleted, not converted once more)
+        const done = { ...((await this.loadPendingCleanup())?.trashDone ?? {}) };
+        const present = new Set(files.map((f) => f.id));
+        for (const f of files) {
+            try {
+                if (!done[f.id] || !present.has(done[f.id])) {
+                    try {
+                        await converted.downloadFile(f.id);
+                        continue;
+                    } catch (e) {
+                        if (!(e instanceof DecryptionError)) throw e;
+                    }
+                    const content = await trash.downloadFile(f.id);
+                    const made = await converted.uploadFile(f.path, content, f.mtime, undefined, { createOnly: true });
+                    done[f.id] = made.id;
+                    await this.noteTrashDone(done);
+                }
+                // (Restored from the trash meanwhile: the file is no longer the
+                // trash's to delete. The converted copy stays in the trash.)
+                if (!(await trash.getFileMetadataById(f.id, f.path))) {
+                    delete done[f.id];
+                    await this.ctx.log(`[Migration] ${f.path} left the trash while it was converted; left as it is.`, "warn");
+                    continue;
+                }
+                await remoteDeletionOf(this.ctx).remove(trash, { id: f.id, path: f.path, kind: "file" }, "maintenance");
+                delete done[f.id];
+                count++;
+            } catch (e) {
+                ok = false;
+                await this.ctx.log(`[Migration] ${f.path} in the trash could not be converted (retried at the next sync): ${String(e)}`, "warn");
+            }
+        }
+        if (count > 0) await this.ctx.log(`[Migration] Converted ${count} file(s) in the trash.`, "info");
+        if (!ok) await this.noteTrashDone(done);
+        return ok;
+    }
+
+    private async noteTrashDone(done: Record<string, string>): Promise<void> {
+        const rec = await this.loadPendingCleanup();
+        if (rec) await this.savePendingCleanup({ ...rec, trashPending: true, trashDone: { ...done } }).catch(() => {});
+    }
+
+    /**
+     * The old folder holds exactly what the catch-up read: no file was added,
+     * changed, renamed or deleted there since (files this device ignores
+     * altogether are not looked at, as in the cleanup). False when it cannot
+     * be listed.
+     */
+    private async oldFolderUnchanged(backupName: string): Promise<boolean> {
+        try {
+            const backup = this.baseAdapter.cloneWithNewVaultName(backupName);
+            if (backup.initialize) await backup.initialize();
+            const seen = new Set<string>();
+            for (const f of await backup.listFiles()) {
+                if (f.kind !== "file" || f.path === MIGRATION_LOCK_FILENAME) continue;
+                if (shouldIgnore(this.ctx, f.path) && !this.leftOutHereOnly(f.path)) continue;
+                if (!f.hash || this.scan[f.path] !== f.hash || this.scanIds[f.path] !== f.id) return false;
+                seen.add(f.path);
+            }
+            return Object.keys(this.scan).every((p) => seen.has(p));
+        } catch (e) {
+            await this.ctx.log(`[Migration] The old folder could not be listed: ${String(e)}`, "warn");
+            return false;
+        }
     }
 
     /**

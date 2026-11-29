@@ -341,12 +341,13 @@ describe("Pushes into the old folder after the catch-up read it", () => {
         return t;
     }
 
-    it("keeps the old folder until the grace time is over", async () => {
+    it("keeps the old folder when something arrived in it after the catch-up, until the next sync takes it in", async () => {
         const t = await lateEdit({ "a.md": "v1" }, (t) => t.drive.write(VAULT, "a.md", "late edit from B", t.idOf("a.md")));
         expect(t.drive.backupName()).toBeDefined();
-        await t.svc.finishBackupCleanup();
-        expect(t.drive.backupName()).toBeDefined();
+        expect((t.ctx.notify as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0])).toContain("noticeBackupKept");
         expect(t.localText("a.md")).toBe("v1");
+        await t.svc.finishBackupCleanup();
+        expect(t.localText("a.md")).toBe("late edit from B");
     });
 
     /** The record a device leaves on the cloud at each sync */
@@ -355,26 +356,22 @@ describe("Pushes into the old folder after the catch-up read it", () => {
     const notices = (t: Awaited<ReturnType<typeof setup>>) =>
         (t.ctx.notify as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0] as string);
 
-    it("says that the old folder is kept while another device syncs the vault", async () => {
-        vi.useFakeTimers({ toFake: ["Date"] });
+    it("deletes the old folder at once while another device syncs the vault, when nothing arrived in it late", async () => {
         const t = await setup({ "a.md": "v1" });
         deviceRecord(t, "device-A");
         deviceRecord(t, "device-B");
         await t.run();
-        expect(t.drive.backupName()).toBeDefined();
-        expect(notices(t)).toContain("noticeBackupKept");
-        // ... and when it is gone
-        vi.setSystemTime(Date.now() + 2 * HOUR);
-        await t.svc.finishBackupCleanup();
         expect(t.drive.backupName()).toBeUndefined();
-        expect(notices(t)).toContain("noticeBackupDeleted");
+        expect(notices(t)).not.toContain("noticeBackupKept");
+        expect(t.local.has(".obsidian/plugins/x/data/local/migration-backup.json")).toBe(false);
+        expect((await t.converted())["a.md"]).toBe("v1");
     });
 
-    it("keeps the old folder when the device records tell nothing", async () => {
+    it("deletes the old folder at once when the device records tell nothing", async () => {
         const t = await setup({ "a.md": "v1" });
         await t.run();
-        expect(t.drive.backupName()).toBeDefined();
-        expect(notices(t)).toContain("noticeBackupKept");
+        expect(t.drive.backupName()).toBeUndefined();
+        expect(notices(t)).not.toContain("noticeBackupKept");
     });
 
     it("deletes the old folder at once when no other device syncs the vault", async () => {
