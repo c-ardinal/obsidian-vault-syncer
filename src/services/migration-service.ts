@@ -48,6 +48,8 @@ export interface PendingBackupCleanup {
     skipped?: Record<string, string>;
     /** The old folder is gone, the trash still holds copies made before the conversion (see convertTrash) */
     trashPending?: boolean;
+    /** Copies in the trash already converted, whose old file is still to delete: old id -> new id */
+    trashDone?: Record<string, string>;
     /**
      * Late versions the cleanup took into this device's vault, not yet on the
      * cloud: path -> content hash. The cleanup is finished only once the sync has
@@ -94,8 +96,6 @@ export class MigrationService {
     private ownLockIds: string[] = [];
     /** The vault folder as it was when this run started */
     private startRootId: string | null = null;
-    /** When this run started (ConversionBase.startedAt) */
-    private startedAt = 0;
     /** undefined until read from disk */
     private pendingCleanup: PendingBackupCleanup | null | undefined = undefined;
     private cleanupRunning = false;
@@ -162,7 +162,6 @@ export class MigrationService {
             throw new Error(`Another device (${rival}) is migrating this vault.`);
         }
         this.startRootId = await this.lockService.getFolderId(this.baseAdapter.vaultName);
-        this.startedAt = Date.now();
         this.conv = {};
         this.carried = {};
         this.syncedHashes = new Map(Object.entries(this.ctx.index).map(([p, e]) => [p, e.hash]));
@@ -857,7 +856,7 @@ export class MigrationService {
         await tempEncryptedAdapter.uploadFile(
             `${this.ctx.pluginDir}/${REMOTE_FILES.conversionBase}`,
             new TextEncoder().encode(JSON.stringify(
-                    conversionBaseOf({ ...this.carried, ...this.conv }, this.scan, this.scanIds, this.scanBase, soleDevice, this.startedAt),
+                    conversionBaseOf({ ...this.carried, ...this.conv }, this.scan, this.scanIds, this.scanBase, soleDevice),
                 ),).buffer,
             Date.now(),
         );
@@ -1023,17 +1022,26 @@ export class MigrationService {
         const converted = new EncryptedAdapter(trash, this.engine, 0);
         let ok = true;
         let count = 0;
+        // (A retry after a failed deletion finds the converted copy made before:
+        // the old file is only deleted, not converted once more)
+        const done = { ...((await this.loadPendingCleanup())?.trashDone ?? {}) };
+        const present = new Set(files.map((f) => f.id));
         for (const f of files) {
             try {
-                try {
-                    await converted.downloadFile(f.id);
-                    continue;
-                } catch (e) {
-                    if (!(e instanceof DecryptionError)) throw e;
+                if (!done[f.id] || !present.has(done[f.id])) {
+                    try {
+                        await converted.downloadFile(f.id);
+                        continue;
+                    } catch (e) {
+                        if (!(e instanceof DecryptionError)) throw e;
+                    }
+                    const content = await trash.downloadFile(f.id);
+                    const made = await converted.uploadFile(f.path, content, f.mtime, undefined, { createOnly: true });
+                    done[f.id] = made.id;
+                    await this.noteTrashDone(done);
                 }
-                const content = await trash.downloadFile(f.id);
-                await converted.uploadFile(f.path, content, f.mtime, undefined, { createOnly: true });
                 await remoteDeletionOf(this.ctx).remove(trash, { id: f.id, path: f.path, kind: "file" }, "maintenance");
+                delete done[f.id];
                 count++;
             } catch (e) {
                 ok = false;
@@ -1041,7 +1049,13 @@ export class MigrationService {
             }
         }
         if (count > 0) await this.ctx.log(`[Migration] Converted ${count} file(s) in the trash.`, "info");
+        if (!ok) await this.noteTrashDone(done);
         return ok;
+    }
+
+    private async noteTrashDone(done: Record<string, string>): Promise<void> {
+        const rec = await this.loadPendingCleanup();
+        if (rec) await this.savePendingCleanup({ ...rec, trashPending: true, trashDone: { ...done } }).catch(() => {});
     }
 
     /**

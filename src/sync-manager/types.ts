@@ -61,13 +61,11 @@ export interface LocalFileIndex {
          *  cloud has no compare-and-set), and then we merge instead of accepting it. */
         ownPushBase?: string;
         /**
-         * Local only: when this device's index first recorded its upload of the
-         * version `pushedHash` (Unix ms; noted while lastAction is "push", kept when
-         * the confirming pull sets it to "pull"). Valid while pushedHash equals hash. A
-         * conversion on another device may have read the old folder before such an
-         * upload arrived there (see rebaseOntoVaultFolder).
+         * Local only: the version this device last uploaded (noted while lastAction
+         * is "push", kept when the confirming pull sets it to "pull"). A conversion
+         * on another device may have read the old folder before such an upload
+         * arrived there (see rebaseOntoVaultFolder).
          */
-        pushedAt?: number;
         pushedHash?: string;
         /** True when this device detected a conflict and is waiting for another device to resolve it */
         pendingConflict?: boolean;
