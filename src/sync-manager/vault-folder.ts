@@ -438,12 +438,7 @@ export async function rebaseOntoVaultFolder(
             // The late version is an edit of what the conversion read. When the vault
             // still holds exactly that, the content here goes up as an edit of it.
             const ancestor = base.scanPlain?.[from ?? path];
-            // (Gone: the file this device sent is another one than the conversion
-            // read, made after that was deleted, which the vault still holds. It
-            // takes that one's place.)
-            const scannedId = base.ids?.[from ?? path];
-            const recreated = there === null && sentLate && !!scannedId && old.fileId !== scannedId;
-            if ((there === mine || recreated) && ancestor !== undefined && now.plainHash === ancestor) {
+            if (there === mine && ancestor !== undefined && now.plainHash === ancestor) {
                 // Synced at the vault's version: the content here is an edit on top of it
                 const entry = {
                     fileId: now.fileId,

@@ -1040,6 +1040,13 @@ export class MigrationService {
                     done[f.id] = made.id;
                     await this.noteTrashDone(done);
                 }
+                // (Restored from the trash meanwhile: the file is no longer the
+                // trash's to delete. The converted copy stays in the trash.)
+                if (!(await trash.getFileMetadataById(f.id, f.path))) {
+                    delete done[f.id];
+                    await this.ctx.log(`[Migration] ${f.path} left the trash while it was converted; left as it is.`, "warn");
+                    continue;
+                }
                 await remoteDeletionOf(this.ctx).remove(trash, { id: f.id, path: f.path, kind: "file" }, "maintenance");
                 delete done[f.id];
                 count++;

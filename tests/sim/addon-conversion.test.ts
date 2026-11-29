@@ -1703,6 +1703,33 @@ describe("vault converted while another device runs (Drive)", () => {
             expect(decryptable(trashFiles(t)[0].content ?? new Uint8Array())).toBe(true);
         });
 
+        it("a copy restored from the trash while it is converted is not deleted from the vault", async () => {
+            const t = await setup();
+            const a = await t.make("A");
+            const b = await t.make("B");
+            await a.dev.userCreate("gone.md", "gone\n");
+            for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
+            await a.dev.userDelete("gone.md");
+            for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
+            const copy = trashFiles(t)[0];
+            const svc = b.dev.sm.migrationService as unknown as { noteTrashDone: (done: Record<string, string>) => Promise<void> };
+            const real = svc.noteTrashDone.bind(svc);
+            let restored = false;
+            svc.noteTrashDone = async (done: Record<string, string>) => {
+                await real(done);
+                if (restored) return;
+                restored = true;
+                // Restored on A between the conversion of the copy and the deletion of its old file
+                const trashed = await listTrash(a.dev.sm.adapter);
+                await restoreFromTrash(a.dev.sm.adapter, trashed.find((x) => x.id === copy.id)!);
+            };
+            await t.convert(b.dev);
+            svc.noteTrashDone = real;
+            expect(restored).toBe(true);
+            expect(t.items().some((i) => i.id === copy.id), "the restored file is still there").toBe(true);
+            expect(trashFiles(t).every((i) => decryptable(i.content ?? new Uint8Array())), "the trash holds only converted copies").toBe(true);
+        });
+
         it("a copy whose old file could not be deleted is not converted twice", async () => {
             const t = await setup();
             const a = await t.make("A");
