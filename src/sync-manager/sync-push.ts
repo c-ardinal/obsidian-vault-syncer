@@ -71,10 +71,12 @@ async function folderToMove(ctx: SyncContext, oldPath: string, newPath: string):
     if (at?.kind === "folder") return null;
     const movedId = movedFolderId(ctx, newPath);
     if (movedId) {
-        const meta = await ctx.adapter.getFileMetadataById(movedId).catch(() => null);
-        if (meta && meta.kind === "folder") return meta;
-        // Deleted in the cloud meanwhile (known here still): a folder at the old
-        // path is the one moved here, made new at the new path it stayed (a copy)
+        // A failed lookup throws: the move is tried again next sync. Not found: the
+        // folder moved here was deleted in the cloud meanwhile, and a folder at the old
+        // path now is another one (made there since): moved here it took that one's
+        // notes along. The notes moved here go one by one instead.
+        const meta = await ctx.adapter.getFileMetadataById(movedId, oldPath);
+        return meta?.kind === "folder" ? meta : null;
     }
     const meta = await ctx.adapter.getFileMetadata(oldPath);
     return meta?.kind === "folder" ? meta : null;
@@ -168,6 +170,13 @@ async function removesOnlyDeletedNotes(
             if (!(await ctx.vault.exists(p))) deletedHere.add(e.fileId);
         } else if (ctx.dirtyPaths.has(p)) movedOut.add(e.fileId);
     }
+    // A folder inside that this device does not know there was made or moved in by
+    // another device after this device's pull: removed with it, it was lost on every
+    // device. Kept, the next pull brings it here (the folder exists again then).
+    const foreignFolder = inside.some(
+        (f) => f.kind === "folder" && knowsCloudFolderAt(ctx, f.id, `${folderPath}/${f.path}`) === false,
+    );
+    if (foreignFolder) return false;
     const files = inside.filter((f) => f.kind !== "folder" && !deletedHere.has(f.id));
     if (files.length === 0) return true;
     // Only notes still to be moved out: removed with the folder now, they were lost.

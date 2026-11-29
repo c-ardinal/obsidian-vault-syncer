@@ -46,6 +46,10 @@
  *   yet) is made here too
  * - a folder deleted here right after its notes were moved out of it (the move
  *   failed once) goes from the cloud once they left it, the notes stay
+ * - a folder renamed here while another device deleted it and made a new one of
+ *   that name: the new one stays where it is, with its notes
+ * - a folder another device made inside a folder deleted here, after this device's
+ *   pull and before its push removes that folder: kept, with its parent
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -594,5 +598,55 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(folders(a)).toEqual([]);
         expect(folders(b)).toEqual([]);
         expect(await b.read("n.md")).toBe("n");
+    });
+
+    it("a folder renamed here does not take the new folder another device made at its old name", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.userCreate("U/old.md", "old");
+        await syncAll([a, b]);
+        await a.ops.rename("U", "V");
+        await b.ops.rmdir("U", true);
+        await sync(b);
+        await b.userCreate("U/new.md", "new on B");
+        await sync(b);
+        await sync(a);
+        await syncAll([a, b]);
+        expect(cloud()).toContain("U/new.md");
+        expect(cloud()).not.toContain("V/new.md");
+        expect(await a.read("U/new.md")).toBe("new on B");
+        expect(await b.read("U/new.md")).toBe("new on B");
+        expect(folders(a)).toEqual(folders(b));
+    });
+
+    it("a subfolder made after this device's pull keeps the folder it deletes", async () => {
+        const { make, sync, syncAll, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.ops.createFolder("T");
+        await syncAll([a, b]);
+        await a.ops.rmdir("T", true);
+        await b.ops.createFolder("T/New");
+        // B's upload lands after A's pull, right before A's push checks T
+        const adapter = (a as unknown as { ctx: { adapter: { getFileMetadata(p: string): Promise<unknown> } } }).ctx.adapter;
+        const real = adapter.getFileMetadata.bind(adapter);
+        let raced = false;
+        adapter.getFileMetadata = async (p: string) => {
+            if (p === "T" && !raced) {
+                raced = true;
+                await sync(b);
+            }
+            return real(p);
+        };
+        await sync(a);
+        adapter.getFileMetadata = real;
+        expect(raced).toBe(true);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Keep.md", "T/", "T/New/"]);
+        expect(folders(a)).toEqual(["T", "T/New"]);
+        expect(folders(b)).toEqual(["T", "T/New"]);
     });
 });
