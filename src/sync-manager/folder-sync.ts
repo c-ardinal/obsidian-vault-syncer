@@ -208,6 +208,22 @@ export function knowsCloudFolderPath(ctx: object, path: string): boolean {
     return [...s.known.values()].some((p) => key(p) === key(path));
 }
 
+/** The folders inside a folder here (any depth, in the sync), outer ones first */
+export async function localFoldersUnder(ctx: SyncContext, folder: string): Promise<string[]> {
+    if (!mirrorsFolders(ctx)) return [];
+    const out: string[] = [];
+    const walk = async (dir: string) => {
+        const { folders } = await ctx.vault.list(dir);
+        for (const f of folders) {
+            if (outOfScope(ctx, f)) continue;
+            out.push(f);
+            await walk(f);
+        }
+    };
+    await walk(folder);
+    return out;
+}
+
 /** Paths of the cloud folders this device knows (undefined: not listed yet) */
 export function knownCloudFolders(ctx: SyncContext): Set<string> | undefined {
     const s = state.get(ctx);

@@ -1,4 +1,4 @@
-import { forgetFolderInCloud, knowsCloudFolderAt, knownCloudFoldersUnder, movedFolderId, noteFoldersInCloud } from "./folder-sync";
+import { forgetFolderInCloud, knowsCloudFolderAt, knownCloudFoldersUnder, localFoldersUnder, movedFolderId, noteFoldersInCloud } from "./folder-sync";
 import { CtxState } from "./context-state";
 import { removeRemote, RemovalDeclinedError } from "./remote-deletion";
 import { noteUploadedForRetention } from "./revision-retention";
@@ -895,7 +895,14 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                             return;
                         }
                         try {
-                            await noteFoldersInCloud(ctx, await ctx.adapter.ensureFoldersExist([path]));
+                            // Made anew from a move (nothing in the cloud to move): the
+                            // folders inside too. Their own marks went with the old place
+                            // (a push between the move and its event dropped them), and
+                            // only a full scan found them later.
+                            // (One moved in here and not pushed yet is moved by its own move.)
+                            const ownMove = (f: string) => [...ctx.pendingFolderMoves.keys()].some((t) => t !== path && (f === t || f.startsWith(t + "/")));
+                            const made = oldPath ? [path, ...(await localFoldersUnder(ctx, path)).filter((f) => !ownMove(f))] : [path];
+                            await noteFoldersInCloud(ctx, await ctx.adapter.ensureFoldersExist(made));
                             ctx.logger.markActionTaken();
                             await ctx.log(`[Smart Push] Synced folder: ${path}`, "info");
                             ctx.dirtyPaths.delete(path);

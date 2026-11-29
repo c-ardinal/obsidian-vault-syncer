@@ -73,6 +73,8 @@
  *   join that folder, the old folder goes from the cloud
  * - a note deleted here while its merged version (a push conflict) uploads: the
  *   deletion is pushed next
+ * - new folders renamed before their first push, the rename seen by the vault
+ *   events only after that push started: the folders inside are pushed too
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { setup } from "./drive-setup";
@@ -1002,5 +1004,37 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(cloud()).toEqual(["Keep.md", "notes/", "notes/sub/"]);
         expect(Object.keys(a.userFiles())).toEqual(["Keep.md"]);
         expect(Object.keys(b.userFiles())).toEqual(["Keep.md"]);
+    });
+
+    it("new folders renamed while their first push runs are all pushed", async () => {
+        const { make, sync, cloud, folders } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await b.userCreate("Keep.md", "keep");
+        await sync(b);
+        await sync(a);
+        await b.ops.createFolder("archive");
+        await b.ops.createFolder("archive/box");
+        await b.ops.createFolder("archive/box/inner");
+        const ad = (b as unknown as { ctx: { adapter: { getChanges(...x: unknown[]): Promise<unknown> } } }).ctx.adapter;
+        const changes = ad.getChanges.bind(ad);
+        let renamed = false;
+        ad.getChanges = async (...x: unknown[]) => {
+            if (!renamed) {
+                renamed = true;
+                await b.ops.rename("archive", "Archive 2");
+            }
+            return changes(...x);
+        };
+        await sync(b);
+        ad.getChanges = changes;
+        expect(renamed).toBe(true);
+        // Ordinary syncs only (a full scan finds them later)
+        for (let i = 0; i < 3; i++) {
+            await sync(b);
+            await sync(a);
+        }
+        expect(cloud()).toEqual(["Archive 2/", "Archive 2/box/", "Archive 2/box/inner/", "Keep.md"]);
+        expect(folders(a)).toEqual(["Archive 2", "Archive 2/box", "Archive 2/box/inner"]);
     });
 });
