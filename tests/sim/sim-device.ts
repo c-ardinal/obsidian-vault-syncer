@@ -2,6 +2,7 @@ import { TFile, type TAbstractFile } from "obsidian";
 import { SyncManager, type SyncManagerSettings, type SyncTrigger } from "../../src/sync-manager";
 import { RevisionCache } from "../../src/services/revision-cache";
 import { BackgroundTransferQueue } from "../../src/sync-manager/background-transfer";
+import { pendingPullsOf } from "../../src/sync-manager/sync-helpers";
 import type { INotificationService } from "../../src/services/notification-service";
 import type { CloudAdapter } from "../../src/types/adapter";
 import type { ICryptoEngine } from "../../src/encryption/interfaces";
@@ -56,6 +57,10 @@ class SkewedVaultAdapter extends MockVaultAdapter {
     }
     override async writeBinary(path: string, content: ArrayBuffer): Promise<void> {
         (this as any).files.set(path, { content: content.slice(0), mtime: Date.now() + this.skewMs() });
+        // As on a real disk (see RealFsVaultAdapter): no file without its folder. A
+        // folder deleted while a write into it was on its way is there again.
+        const parts = path.split("/");
+        for (let i = 1; i < parts.length; i++) await this.mkdir(parts.slice(0, i).join("/"));
     }
 }
 
@@ -271,7 +276,9 @@ export class SimDevice {
             this.fs === "windows" ||
             (this.fs === "real-fs" && (process.platform === "darwin" || process.platform === "win32"));
         this.ctx.log = async (msg: string, level = "info") => {
-            if (alive()) opts.log(this.name, `${level.toUpperCase()} ${msg}`);
+            if (!alive()) return;
+            if (msg.includes("=== SMART SYNC COMPLETED ===")) this.syncRunsDone++;
+            opts.log(this.name, `${level.toUpperCase()} ${msg}`);
         };
         this.onBoot?.(this);
     }
@@ -421,6 +428,37 @@ export class SimDevice {
         return true;
     }
 
+    /** Make an empty folder (and the folders on its way), like "New folder" */
+    async userCreateFolder(path: string): Promise<boolean> {
+        if (await this.vaultAdapter.exists(path)) return false;
+        const parts = path.split("/");
+        for (let i = 1; i <= parts.length; i++) {
+            const cur = parts.slice(0, i).join("/");
+            if (!(await this.vaultAdapter.exists(cur))) await this.ops.createFolder(cur);
+            else if (await this.isFile(cur)) return false;
+        }
+        return true;
+    }
+
+    async isFolder(path: string): Promise<boolean> {
+        return (await this.vaultAdapter.stat(path))?.type === "folder";
+    }
+
+    /** User-visible folders (excludes hidden ones such as .obsidian/) */
+    async userFolders(): Promise<string[]> {
+        const out: string[] = [];
+        const walk = async (dir: string) => {
+            const { folders } = await this.vaultAdapter.list(dir);
+            for (const f of folders) {
+                if (f.split("/").some((part) => part.startsWith("."))) continue;
+                out.push(f);
+                await walk(f);
+            }
+        };
+        await walk("");
+        return out.sort();
+    }
+
     /** Rename a folder (like dragging it in the file explorer) */
     async userRenameFolder(oldPath: string, newPath: string): Promise<boolean> {
         if (await this.isFile(oldPath)) return false;
@@ -428,6 +466,8 @@ export class SimDevice {
         const sameName = (p: string) => p.normalize("NFC").toLowerCase();
         const caseOnly = this.fs !== "linux" && sameName(oldPath) === sameName(newPath) && oldPath !== newPath;
         if (!caseOnly && (await this.vaultAdapter.exists(newPath))) return false;
+        // Into a folder that is there (made first, as in the file explorer)
+        await this.ensureParent(newPath);
         await this.ops.rename(oldPath, newPath);
         return true;
     }
@@ -452,13 +492,24 @@ export class SimDevice {
 
     // ─── Sync ───
 
+    /**
+     * Syncs that finished without an error (virtual times), for "had it seen X" checks.
+     * ran: it went through (not stopped early, e.g. by a failed check while offline).
+     */
+    readonly completedSyncs: { start: number; end: number; ran: boolean }[] = [];
+    /** Syncs that went through to their end (counted from the sync's own log) */
+    private syncRunsDone = 0;
+
     /** Fire-and-forget sync (like a trigger). Errors are recorded, not thrown. */
     startSync(trigger: SyncTrigger = "timer-sync", scanVault = false): Promise<void> {
         this.syncsStarted++;
         const gen = this.generation;
+        const start = Date.now();
+        const runsBefore = this.syncRunsDone;
         const p = this.sm
             .requestSmartSync(trigger, scanVault)
             .then(async () => {
+                if (gen === this.generation) this.completedSyncs.push({ start, end: Date.now(), ran: this.syncRunsDone > runsBefore });
                 if (gen === this.generation && this.afterSync) await this.afterSync(this);
             })
             .catch((e) => {
@@ -500,6 +551,12 @@ export class SimDevice {
             joined: this.joined,
             syncState: this.ctx.syncState,
             dirtyPaths: [...this.ctx.dirtyPaths.keys()],
+            /** Changes the pull could not apply yet, retried by the next sync */
+            pendingPulls: [...pendingPullsOf(this.ctx).values()].map((p) => p.file.path),
+            /** Deletions of our uploads waiting for the deleting device's mark */
+            waitingDeletions: Object.entries(this.ctx.index)
+                .filter(([, e]) => (e as { remoteDeletionSeenAt?: number }).remoteDeletionSeenAt !== undefined)
+                .map(([p]) => p),
             pendingConflicts: Object.entries(this.ctx.localIndex)
                 .filter(([, e]: any) => e.pendingConflict)
                 .map(([p]) => p),

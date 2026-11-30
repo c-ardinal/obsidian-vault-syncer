@@ -466,7 +466,8 @@ export class DrivePathResolver {
     async ensureFoldersExist(
         folderPaths: string[],
         onProgress?: (current: number, total: number, name: string) => void,
-    ): Promise<void> {
+    ): Promise<Record<string, string>> {
+        const ids: Record<string, string> = {};
         // First ensure root folders exist
         await this.ensureRootFolders();
 
@@ -508,8 +509,10 @@ export class DrivePathResolver {
 
                             if (this.folderCache.has(pathAccumulator)) {
                                 currentParentId = this.folderCache.get(pathAccumulator)!;
+                                ids[pathAccumulator] = currentParentId;
                             } else {
                                 currentParentId = await this.folderStep(pathAccumulator, part, currentParentId, true);
+                                ids[pathAccumulator] = currentParentId;
                                 // Also populate resolveCache for intermediate paths
                                 if (!this.resolveCache.has(pathAccumulator)) {
                                     this.resolveCache.set(
@@ -523,6 +526,14 @@ export class DrivePathResolver {
                 );
             }
         }
+        return ids;
+    }
+
+    /** Whether this id is a folder whose path is cached here */
+    holdsFolderId(id: string): boolean {
+        if (this.idToPathCache.has(id)) return true;
+        for (const v of this.folderCache.values()) if (v === id) return true;
+        return false;
     }
 
     /** Clear folder and resolve caches. Called at start of listFiles for fresh state. */

@@ -26,9 +26,30 @@ export interface RemoteDeletionTarget {
     /** Vault path (or cloud name for items outside the vault), for logs and records */
     path: string;
     kind?: "file" | "folder";
+    /**
+     * Asked right before the removal itself (after any copy to the trash): false
+     * leaves the item in place and the removal fails with RemovalDeclinedError.
+     * Drive removes a folder with everything in it, including a note another device
+     * put there after the folder was checked.
+     */
+    stillRemovable?: () => Promise<boolean>;
 }
 
-export interface RemoteDeletionRecord extends RemoteDeletionTarget {
+/** The last check of a removal (RemoteDeletionTarget.stillRemovable) said no */
+export class RemovalDeclinedError extends Error {
+    constructor(path: string) {
+        super(`Not removed (changed since it was checked): ${path}`);
+        this.name = "RemovalDeclinedError";
+    }
+}
+
+/** Remove through the adapter, after the target's last check */
+export async function removeNow(adapter: CloudAdapter, target: RemoteDeletionTarget): Promise<void> {
+    if (target.stillRemovable && !(await target.stillRemovable())) throw new RemovalDeclinedError(target.path);
+    await adapter.deleteFile(target.id);
+}
+
+export interface RemoteDeletionRecord extends Omit<RemoteDeletionTarget, "stillRemovable"> {
     reason: RemoteDeletionReason;
     /** Unix time (ms) of the removal */
     at: number;
@@ -45,7 +66,7 @@ export interface RemoteDeletionStrategy {
 
 /** Removes at once through the adapter (the behaviour of every version so far). */
 export const immediateRemoteDeletion: RemoteDeletionStrategy = {
-    remove: (adapter, target) => adapter.deleteFile(target.id),
+    remove: (adapter, target) => removeNow(adapter, target),
 };
 
 export type RemoteDeletionListener = (record: RemoteDeletionRecord) => void;
@@ -73,7 +94,8 @@ export class RemoteDeletionService {
         reason: RemoteDeletionReason,
     ): Promise<void> {
         await this.strategy.remove(adapter, target, reason);
-        const record: RemoteDeletionRecord = { ...target, reason, at: this.now() };
+        const record: RemoteDeletionRecord = { id: target.id, path: target.path, kind: target.kind, reason, at: this.now() };
+        if (record.kind === undefined) delete record.kind;
         for (const listener of this.listeners) {
             try {
                 listener(record);

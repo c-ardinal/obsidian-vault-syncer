@@ -1468,8 +1468,12 @@ async function checkScreens(page, lang, { mobile = false } = {}) {
         await setVisibility("hidden");
         await sleep(3300);
         await setVisibility("visible");
+        // The sync request is made asynchronously: on a busy runner it came after a
+        // fixed 200 ms wait, and the check failed although the sync was started
+        const resumeCount = () => page.evaluate(() => window.__syncCalls.filter((t) => t !== "modify-sync").length);
+        await waitFor(async () => (await resumeCount()) > 0, { timeout: 3000, interval: 50, what: "resume sync" }).catch(() => {});
         await sleep(200);
-        const afterResume = await page.evaluate(() => window.__syncCalls.filter((t) => t !== "modify-sync").length);
+        const afterResume = await resumeCount();
         await page.evaluate(() => window.dispatchEvent(new Event("online")));
         await sleep(200);
         const calls = await page.evaluate((id) => {

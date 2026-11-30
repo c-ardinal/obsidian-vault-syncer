@@ -1,5 +1,6 @@
+import { forgetFolderInCloud, knowsCloudFolderAt, knownCloudFoldersUnder, localFoldersUnder, mirrorsFolders, movedFolderId, noteFoldersInCloud } from "./folder-sync";
 import { CtxState } from "./context-state";
-import { removeRemote } from "./remote-deletion";
+import { removeRemote, RemovalDeclinedError } from "./remote-deletion";
 import { noteUploadedForRetention } from "./revision-retention";
 import { recordActivity } from "./device-registry";
 import { reviewPlan, type PlanDecision, type PlannedChange } from "./sync-plan";
@@ -14,11 +15,11 @@ import {
     isAlwaysForbiddenOnRemote,
     shouldNotBeOnRemote,
     shouldIgnore,
-    holdsDeviceExcluded,
     isDeviceExcluded,
     deviceMaxFileBytes,
     exceedsDeviceSizeLimit,
     hashContent,
+    makeLocalFolder,
     noteVacatedFolder,
 } from "./file-utils";
 import { loadCommunication, saveIndex, saveLocalIndex, releaseLockAfterPush, findForeignLock, renameLocal, confirmMissingForDeletion, clearDeleteIntent, hasDeleteIntent, noteDeleteIntent, takeUnsyncedRename, peekUnsyncedRename, takeReplacedNote, noteVanishedUpload } from "./state";
@@ -56,6 +57,54 @@ import { storesTransformedContent } from "./content-identity";
 import { inConfigDir } from "../utils/config-dir";
 
 
+/**
+ * The cloud folder a folder move here takes along, or null when the notes move one
+ * by one instead. The folder the user moved is the one this device knew at the old
+ * place at that moment (its id): looked up by the old name, a folder another device
+ * made there since (after moving the first one away itself) was taken and moved onto
+ * the same name: two folders of one name. Not moved either when the new place holds
+ * a cloud folder already (moved there by another device too).
+ */
+async function folderToMove(ctx: SyncContext, oldPath: string, newPath: string): Promise<CloudFile | null> {
+    // A folder there already: another one, or ours moved there by another device too
+    const at = await ctx.adapter.getFileMetadata(newPath);
+    if (at?.kind === "folder") return null;
+    const movedId = movedFolderId(ctx, newPath);
+    if (movedId) {
+        // A failed lookup throws: the move is tried again next sync. Not found: the
+        // folder moved here was deleted in the cloud meanwhile, and a folder at the old
+        // path now is another one (made there since): moved here it took that one's
+        // notes along. The notes moved here go one by one instead.
+        const meta = await ctx.adapter.getFileMetadataById(movedId, oldPath);
+        return meta?.kind === "folder" ? meta : null;
+    }
+    const meta = await ctx.adapter.getFileMetadata(oldPath);
+    return meta?.kind === "folder" ? meta : null;
+}
+
+/**
+ * A folder moved here onto one the cloud has there already (made or moved there by
+ * another device): its notes move one by one into that one. The folder they leave
+ * goes with the next push, as a folder deleted here (the guard waits for the notes
+ * to leave it, and keeps it for what another device put there); the folders inside
+ * are made in the joined one first. Left as it was, it
+ * stayed in the cloud, empty, and came back on every other device.
+ */
+async function leaveMergedFolder(ctx: SyncContext, oldPath: string, newPath: string): Promise<void> {
+    const id = movedFolderId(ctx, newPath);
+    if (!id || !knowsCloudFolderAt(ctx, id, oldPath) || (await ctx.vault.exists(oldPath))) return;
+    const at = await ctx.adapter.getFileMetadataById(id, oldPath);
+    if (at?.kind !== "folder" || at.path !== oldPath) return;
+    // The folders inside (empty ones too: only notes move one by one) are made in
+    // the folder joined first. Removed with the old folder without, they were lost
+    // on every other device.
+    const inside = await localFoldersUnder(ctx, newPath);
+    if (inside.length > 0) await noteFoldersInCloud(ctx, await ctx.adapter.ensureFoldersExist(inside));
+    ctx.deletedFolders.add(oldPath);
+    ctx.dirtyPaths.set(oldPath, Date.now());
+    await ctx.log(`[Smart Push] Folder ${oldPath} moved onto ${newPath} already in the cloud: its notes move one by one, the folder goes next sync`, "info");
+}
+
 /** Walk directory tree of missing files to infer deleted folders */
 async function inferDeletedFolders(ctx: SyncContext): Promise<void> {
     if (ctx.dirtyPaths.size === 0) return;
@@ -77,7 +126,6 @@ async function inferDeletedFolders(ctx: SyncContext): Promise<void> {
         while (folder) {
             if (checkedFolders.has(folder)) break;
             if (shouldIgnore(ctx, folder)) break;
-            if (holdsDeviceExcluded(ctx, folder, Object.keys(ctx.index))) break;
             if (ctx.deletedFolders.has(folder)) {
                 checkedFolders.add(folder);
                 break;
@@ -116,22 +164,61 @@ function planFolderDeletions(ctx: SyncContext): PlannedFolderDeletion[] {
  * Whether everything in the cloud folder is a note deleted here. Drive removes a
  * folder with all it holds, including notes another device put there after this
  * device deleted the folder (they were lost, on every device). Unknown when the
- * folder cannot be listed: then it is not removed as a whole.
+ * folder cannot be listed: then it is not removed now, and checked again by the
+ * next push (declined, the deletion of an empty folder was lost for good).
  */
-async function removesOnlyDeletedNotes(ctx: SyncContext, folderPath: string, folderId: string): Promise<boolean> {
+async function removesOnlyDeletedNotes(
+    ctx: SyncContext,
+    folderPath: string,
+    folderId: string,
+    /** Gets the ids of what the cloud folder holds, as listed */
+    listed?: (ids: Set<string>) => void,
+): Promise<boolean | "unknown" | "later"> {
     let inside: CloudFile[];
     try {
         inside = await ctx.adapter.listFiles(folderId);
     } catch (e) {
         await ctx.log(`[Smart Push] Could not list folder ${folderPath}: ${String(e)}`, "warn");
-        return false;
+        return "unknown";
     }
+    listed?.(new Set(inside.map((f) => f.id)));
     const prefix = folderPath + "/";
     const deletedHere = new Set<string>();
+    /** Notes moved out of the folder here, their moves not pushed yet (they leave it in this push) */
+    const movedOut = new Set<string>();
     for (const [p, e] of Object.entries(ctx.index)) {
-        if (p.startsWith(prefix) && e.fileId && !(await ctx.vault.exists(p))) deletedHere.add(e.fileId);
+        if (!e.fileId) continue;
+        if (p.startsWith(prefix)) {
+            // Left out here (images and media turned off since, a pattern): missing
+            // here, it is not deleted here. Taken for deleted, the folder went with
+            // it from every device.
+            if (shouldIgnore(ctx, p)) continue;
+            if (!(await ctx.vault.exists(p))) deletedHere.add(e.fileId);
+        } else if (ctx.dirtyPaths.has(p)) movedOut.add(e.fileId);
     }
-    return inside.every((f) => f.kind === "folder" || deletedHere.has(f.id));
+    // A folder inside that this device does not know there was made or moved in by
+    // another device after this device's pull: removed with it, it was lost on every
+    // device. Kept, the next pull brings it here (the folder exists again then).
+    const foreignFolder = inside.some(
+        (f) => f.kind === "folder" && knowsCloudFolderAt(ctx, f.id, `${folderPath}/${f.path}`) === false,
+    );
+    if (foreignFolder) return false;
+    // A folder inside still to be moved out (its move failed, tried again next sync):
+    // removed with it now, it was lost with the folders inside it. Like a note moved
+    // out, the folder goes with the next push, once that one left it.
+    const movingOut = new Set<string>();
+    for (const [to, from] of ctx.pendingFolderMoves) {
+        if (to.startsWith(prefix)) continue;
+        const id = movedFolderId(ctx, to);
+        if (id) movingOut.add(id);
+        else if (from.startsWith(prefix)) movingOut.add(`path:${from.slice(prefix.length)}`);
+    }
+    if (inside.some((f) => f.kind === "folder" && (movingOut.has(f.id) || movingOut.has(`path:${f.path}`)))) return "later";
+    const files = inside.filter((f) => f.kind !== "folder" && !deletedHere.has(f.id));
+    if (files.length === 0) return true;
+    // Only notes still to be moved out: removed with the folder now, they were lost.
+    // The folder goes with the next push, once they left it.
+    return files.every((f) => movedOut.has(f.id)) ? "later" : false;
 }
 
 /** Delete folders from remote (deepest first). Folders the guard held are left for a later sync. */
@@ -158,10 +245,17 @@ async function executeFolderDeletions(
 
     // planned is sorted by depth (deepest first) to handle nested deletions cleanly
     for (const folderPath of folders) {
+        /** Files under the folder here that the cloud holds elsewhere: not gone with it */
+        const elsewhere = new Set<string>();
         try {
-            const meta = await ctx.adapter.getFileMetadata(folderPath);
+            const found = await ctx.adapter.getFileMetadata(folderPath);
+            // Another folder there now (moved or made there by another device since
+            // this device saw the deleted one): not the folder deleted here
+            const foreign = found?.kind === "folder" && knowsCloudFolderAt(ctx, found.id, folderPath) === false;
+            if (foreign) await ctx.log(`[Smart Push] Folder ${folderPath} in the cloud is not the one deleted here: kept`, "info");
+            const meta = foreign ? null : found;
             if (meta && meta.id) {
-                if (meta.kind === "folder" && !(await removesOnlyDeletedNotes(ctx, folderPath, meta.id))) {
+                const decline = async () => {
                     // The folder holds notes this device did not delete (another device
                     // added them, or a pull brought them here since): removing it would
                     // take them too. Its deleted notes go one by one (still marked).
@@ -171,18 +265,56 @@ async function executeFolderDeletions(
                         `[Smart Push] Folder ${folderPath} holds notes not deleted here: deleting its notes one by one`,
                         "info",
                     );
+                    // The cloud keeps the folder: here again too. Left away, it was
+                    // missing here for good once the notes kept in it were deleted
+                    // before this device pulled them (and every scan listed it again).
+                    if (mirrorsFolders(ctx) && (await makeLocalFolder(ctx, folderPath))) {
+                        await ctx.log(`[Smart Push] Folder ${folderPath} made here again (kept in the cloud)`, "debug");
+                    }
+                };
+                /** What the cloud folder held when last listed */
+                let inside = new Set<string>();
+                const listed = (ids: Set<string>) => (inside = ids);
+                const removable = meta.kind === "folder" ? await removesOnlyDeletedNotes(ctx, folderPath, meta.id, listed) : true;
+                if (removable === "unknown") continue;
+                if (removable === "later") {
+                    await ctx.log(`[Smart Push] Folder ${folderPath} still holds notes moved out of it here: deleted next sync`, "debug");
+                    continue;
+                }
+                if (!removable) {
+                    await decline();
                     continue;
                 }
                 if (meta.kind === "folder") {
-                    await removeRemote(
-                        ctx,
-                        { id: meta.id, path: folderPath, kind: "folder" },
-                        "user-folder",
-                    );
-                    // The files inside went with it, each as last seen here
-                    for (const [p, e] of Object.entries(ctx.index)) {
-                        if (p.startsWith(folderPath + "/") && e.fileId) noteDeletionMark(ctx, e.fileId, e.hash, { path: p, plain: e.plainHash ?? e.hash });
+                    try {
+                        await removeRemote(
+                            ctx,
+                            {
+                                id: meta.id,
+                                path: folderPath,
+                                kind: "folder",
+                                // Checked again right before the removal: a note another
+                                // device uploaded into it meanwhile (while the copies to
+                                // the trash were made) went with the folder, on every device
+                                // (checked again by the next push, which declines it then)
+                                stillRemovable: async () => (await removesOnlyDeletedNotes(ctx, folderPath, meta.id, listed)) === true,
+                            },
+                            "user-folder",
+                        );
+                    } catch (e) {
+                        if (!(e instanceof RemovalDeclinedError)) throw e;
+                        await ctx.log(`[Smart Push] Folder ${folderPath} changed while being deleted: checked again next sync`, "info");
+                        continue;
                     }
+                    // The files inside went with it, each as last seen here. A file moved
+                    // in here and not pushed was elsewhere in the cloud: it stays marked
+                    // and goes one by one (taken for gone, its deletion was lost)
+                    for (const [p, e] of Object.entries(ctx.index)) {
+                        if (!p.startsWith(folderPath + "/") || !e.fileId) continue;
+                        if (inside.has(e.fileId)) noteDeletionMark(ctx, e.fileId, e.hash, { path: p, plain: e.plainHash ?? e.hash });
+                        else elsewhere.add(p);
+                    }
+                    forgetFolderInCloud(ctx, meta.id);
                     recordActivity(ctx, "delete", folderPath);
                     ctx.logger.markActionTaken();
                     folderDeletedCount++;
@@ -216,13 +348,13 @@ async function executeFolderDeletions(
             // of that name): what is in it now is not part of the deletion. Clearing it
             // too left a new note there unsynced for good.
             for (const dirtyPath of Array.from(ctx.dirtyPaths.keys())) {
-                if (dirtyPath.startsWith(prefix) && !(await ctx.vault.exists(dirtyPath))) {
+                if (dirtyPath.startsWith(prefix) && !elsewhere.has(dirtyPath) && !(await ctx.vault.exists(dirtyPath))) {
                     ctx.dirtyPaths.delete(dirtyPath);
                 }
             }
             const allPaths = Object.keys(ctx.index);
             for (const path of allPaths) {
-                if (path.startsWith(prefix) && !(await ctx.vault.exists(path))) {
+                if (path.startsWith(prefix) && !elsewhere.has(path) && !(await ctx.vault.exists(path))) {
                     delete ctx.index[path];
                     delete ctx.localIndex[path];
                 }
@@ -534,6 +666,12 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
         if (await ctx.vault.exists(folder)) {
             ctx.deletedFolders.delete(folder);
             await ctx.log(`[Smart Push] Folder ${folder} exists again: deleting its notes one by one`, "debug");
+            // The cloud folders that were inside and are not here again went with it
+            for (const sub of knownCloudFoldersUnder(ctx, folder)) {
+                if (await ctx.vault.exists(sub)) continue;
+                if (!(await ctx.vault.exists(dirname(sub)))) continue;
+                ctx.deletedFolders.add(sub);
+            }
         }
     }
 
@@ -655,15 +793,22 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                 const stat = await ctx.vault.stat(path);
                 if (stat) {
                     if (stat.type === "folder") {
+                        // A synced note had this name (deleted, then a folder made under
+                        // it): the note goes from the cloud too. Taken for the folder only,
+                        // the note stayed in the cloud beside it for good.
+                        if (ctx.index[path]?.fileId && !deleteQueue.includes(path)) deleteQueue.push(path);
                         const oldPath = ctx.pendingFolderMoves.get(path);
                         if (oldPath) {
                             try {
-                                const oldMeta = await ctx.adapter.getFileMetadata(oldPath);
+                                const oldMeta = await folderToMove(ctx, oldPath, path);
                                 if (oldMeta?.id) {
                                     const newName = basename(path);
                                     const newParentPath = dirname(path);
 
                                     await ctx.adapter.moveFile(oldMeta.id, newName, newParentPath);
+                                    ctx.pendingFolderMoves.delete(path);
+                                    // Folders inside that another device made meanwhile came along
+                                    await noteFoldersInCloud(ctx, { [path]: oldMeta.id });
                                     ctx.logger.markActionTaken();
                                     recordActivity(ctx, "rename", path, oldPath);
                                     moveCount++;
@@ -682,7 +827,24 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                                     for (const p of Object.keys(ctx.index)) {
                                         if (p.startsWith(path + "/")) {
                                             const entry = ctx.index[p];
-                                            if (entry.pendingMove?.oldPath?.startsWith(oldPrefix)) {
+                                            const from = entry.pendingMove?.oldPath;
+                                            if (from?.startsWith(oldPrefix) && path + "/" + from.slice(oldPrefix.length) !== p) {
+                                                // Renamed inside the folder too: still to do, from
+                                                // its place in the cloud folder just moved
+                                                const carried = { oldPath: path + "/" + from.slice(oldPrefix.length) };
+                                                entry.pendingMove = carried;
+                                                if (ctx.localIndex[p]) ctx.localIndex[p].pendingMove = { ...carried };
+                                            } else if (from?.startsWith(oldPrefix)) {
+                                                // Written by a pull at the old place after the
+                                                // folder moved here (the rename event came later):
+                                                // it moved with the cloud folder. Left there, it
+                                                // was uploaded again as a new note (a duplicate).
+                                                if (!(await ctx.vault.exists(p)) && (await ctx.vault.exists(from))) {
+                                                    await renameLocal(ctx, from, p);
+                                                    ctx.dirtyPaths.delete(from);
+                                                    noteVacatedFolder(ctx, from);
+                                                    await ctx.log(`[Smart Push] Moved with its folder: ${from} -> ${p}`, "debug");
+                                                }
                                                 delete entry.pendingMove;
                                                 delete entry.forcePush;
                                                 if (ctx.localIndex[p]) {
@@ -721,11 +883,17 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                                     ctx.dirtyPaths.delete(path);
                                     return;
                                 }
+                                await leaveMergedFolder(ctx, oldPath, path);
                             } catch (e) {
+                                // Tried again next sync, with the notes inside: made new here
+                                // instead, the folder stayed at its old place in the cloud (a
+                                // copy), and the notes moved one by one made that new folder
                                 await ctx.log(
-                                    `[Smart Push] Optimal folder move failed for ${path}, falling back: ${String(e)}`,
+                                    `[Smart Push] Folder move failed for ${path}, tried again next sync: ${String(e)}`,
                                     "warn",
                                 );
+                                heldFolderMoves.push(path);
+                                return;
                             }
                         }
 
@@ -740,7 +908,25 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                             return;
                         }
                         try {
-                            await ctx.adapter.ensureFoldersExist([path]);
+                            // Made anew from a move (nothing in the cloud to move): the
+                            // folders inside too. Their own marks went with the old place
+                            // (a push between the move and its event dropped them), and
+                            // only a full scan found them later.
+                            // (One moved in here and not pushed yet is moved by its own move.)
+                            const ownMove = (f: string) => [...ctx.pendingFolderMoves.keys()].some((t) => t !== path && (f === t || f.startsWith(t + "/")));
+                            const made = oldPath ? [path, ...(await localFoldersUnder(ctx, path)).filter((f) => !ownMove(f))] : [path];
+                            let ids;
+                            try {
+                                ids = await ctx.adapter.ensureFoldersExist(made);
+                            } catch (first) {
+                                // Asked once more right away (it finds what is there): the
+                                // response may be lost with the folder made. Unknown here, the
+                                // folder renamed again before the retry stayed in the cloud
+                                // at this name (empty, on every other device).
+                                await ctx.log(`[Smart Push] Folder ${path} not confirmed, asked again: ${String(first)}`, "debug");
+                                ids = await ctx.adapter.ensureFoldersExist(made);
+                            }
+                            await noteFoldersInCloud(ctx, ids);
                             ctx.logger.markActionTaken();
                             await ctx.log(`[Smart Push] Synced folder: ${path}`, "info");
                             ctx.dirtyPaths.delete(path);
@@ -1049,6 +1235,8 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
             }
         }
     };
+    /** Folder moves that failed (network): tried again next sync, the notes inside with them */
+    const heldFolderMoves: string[] = [];
     // Folder moves first, one at a time and outer folder first: a note moved with its
     // folder must find the folder under its new name. Run alongside, it looked for the
     // new folder before the move and created a second folder of that name on Drive.
@@ -1058,6 +1246,7 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
     for (const path of folderMoves) await processDirtyPath(path);
     for (const path of dirtyPathsSnapshot) {
         if (underPlannedFolder(path) || folderMoves.includes(path)) continue;
+        if (heldFolderMoves.some((h) => path.startsWith(h + "/"))) continue;
         dirtyPathTasks.push(() => processDirtyPath(path));
     }
     if (dirtyPathTasks.length > 0) {
@@ -1171,6 +1360,11 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
     try {
         const foldersToCreate = new Set<string>();
         for (const file of uploadQueue) {
+            // An edit of a file the cloud has goes to that file by id, wherever it is.
+            // Its folder looked up by name was gone when another device had just moved
+            // it: made again, the old folder came back (empty) next to the moved one.
+            const known = ctx.index[file.path];
+            if (known?.fileId && !known.pendingMove) continue;
             const parts = file.path.split("/");
             for (let i = 1; i < parts.length; i++) {
                 foldersToCreate.add(parts.slice(0, i).join("/"));
@@ -1179,7 +1373,7 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
 
         if (foldersToCreate.size > 0) {
             const sortedFolders = Array.from(foldersToCreate).sort((a, b) => a.length - b.length);
-            await ctx.adapter.ensureFoldersExist(sortedFolders);
+            await noteFoldersInCloud(ctx, await ctx.adapter.ensureFoldersExist(sortedFolders));
         }
 
         const tasks: (() => Promise<void>)[] = [];
@@ -1449,7 +1643,10 @@ export async function smartPush(ctx: SyncContext, scanVault: boolean): Promise<b
                                                 .catch(() => null);
                                             if (latest && contentFingerprint(latest) !== contentFingerprint(mergedContent)) {
                                                 ctx.dirtyPaths.set(file.path, Date.now());
-                                            } else {
+                                            } else if (latest && ctx.dirtyPaths.get(file.path) === file.dirtyAt) {
+                                                // Unmarked only when not marked again since (as the plain
+                                                // push): deleted meanwhile, the deletion is pushed next.
+                                                // Unmarked, it was lost and the note came back.
                                                 ctx.dirtyPaths.delete(file.path);
                                             }
                                             ctx.logger.markActionTaken();

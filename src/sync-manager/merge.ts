@@ -1118,7 +1118,11 @@ export async function waitForVanishEvent(ctx: SyncContext, path: string): Promis
     let seen = vanishedLocally.get(ctx);
     if (!seen) vanishedLocally.set(ctx, (seen = new Map<string, number>()));
     const since = seen.get(path);
-    if (since !== undefined && Date.now() - since >= MISSING_EVENT_GRACE_MS) {
+    // Twice the scan's wait: a rename whose event was lost (app killed) is paired by
+    // the scan once the grace period is over (pairLoneRename). Pulled back at the
+    // same time, the note was there again before the scan looked, and the renamed
+    // copy went up as a second note.
+    if (since !== undefined && Date.now() - since >= 2 * MISSING_EVENT_GRACE_MS) {
         seen.delete(path);
         return false;
     }

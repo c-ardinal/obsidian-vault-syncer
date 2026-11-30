@@ -77,9 +77,19 @@ export function takePeekedChanges(ctx: object, token: string): CloudChanges | un
  * retry, a file held by another device's merge, a requested cleanup. Then the
  * sync runs its full checks whatever the feed says.
  */
+/**
+ * How long a deletion of our own upload waits for the deleting device's mark when
+ * the shared index does not change meanwhile (a change of it is in the feed).
+ */
+export const DELETION_MARK_WAIT_MS = 10 * 60 * 1000;
+
 export function hasLocalSyncWork(ctx: ChangePeekCtx): boolean {
     if (ctx.dirtyPaths.size > 0 || ctx.forceCleanupNextSync) return true;
     if (pendingPullsOf(ctx).size > 0) return true;
+    // A deletion that waited for its mark long enough is decided now (a quiet feed
+    // left it waiting for good)
+    const now = Date.now();
+    if (Object.values(ctx.index).some((e) => e.remoteDeletionSeenAt !== undefined && now - e.remoteDeletionSeenAt >= DELETION_MARK_WAIT_MS)) return true;
     return Object.values(ctx.localIndex).some((e) => e.pendingConflict);
 }
 

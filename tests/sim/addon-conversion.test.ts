@@ -1768,7 +1768,10 @@ describe("vault converted while another device runs (Drive)", () => {
                 await real(done);
                 if (restored) return;
                 restored = true;
-                // Restored on A between the conversion of the copy and the deletion of its old file
+                // Restored on A between the conversion of the copy and the deletion of its old file.
+                // The old vault folder is gone by now (like Drive, a move into it is a 404): the
+                // restore goes into the vault folder that is there, as after A looks it up again.
+                (a.dev.sm.adapter as unknown as { pathResolver: { reset(): void } }).pathResolver.reset();
                 const trashed = await listTrash(a.dev.sm.adapter);
                 await restoreFromTrash(a.dev.sm.adapter, trashed.find((x) => x.id === copy.id)!);
             };

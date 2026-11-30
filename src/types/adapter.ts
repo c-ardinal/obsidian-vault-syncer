@@ -192,10 +192,11 @@ export interface CloudAdapter {
      */
     copyFile?(fileId: string, newName: string, newParentPath: string): Promise<CloudFile>;
     createFolder(path: string): Promise<string>;
+    /** Resolves to the cloud ids of the folders (and the folders on their way) when the cloud has ids */
     ensureFoldersExist(
         folderPaths: string[],
         onProgress?: (current: number, total: number, name: string) => void,
-    ): Promise<void>;
+    ): Promise<Record<string, string> | void>;
     fileExistsById(fileId: string): Promise<boolean>;
 
     /** When a file was created on the cloud, Unix ms (optional; undefined: not known) */
@@ -208,6 +209,12 @@ export interface CloudAdapter {
     getStartPageToken?(): Promise<string>;
     getChanges?(pageToken: string): Promise<CloudChanges>;
     listFiles(folderId?: string): Promise<CloudFile[]>;
+    /**
+     * Every folder of the vault, empty ones included (kind "folder", paths relative
+     * to the vault). A cloud that keeps folders as items of their own has it: the
+     * sync then mirrors the folder tree, not only the folders that hold files.
+     */
+    listFolders?(): Promise<CloudFile[]>;
     setLogger(logger: (msg: string, level?: string) => void): void;
 
     /**

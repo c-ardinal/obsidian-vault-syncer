@@ -1,6 +1,14 @@
+import {
+    followFolderChanges,
+    knownCloudFolders,
+    makeFoldersNotMade,
+    oweFolderListing,
+    reconcileFolderTree,
+    removeFoldersGoneFromCloud,
+} from "./folder-sync";
 import { capabilitiesOf, type CloudChanges, type CloudFile } from "../types/adapter";
 import { noteRecordChange } from "./device-registry";
-import { isQuietCycle, takePeekedChanges } from "./change-peek";
+import { DELETION_MARK_WAIT_MS, isQuietCycle, takePeekedChanges } from "./change-peek";
 import { removeRemote } from "./remote-deletion";
 import { PlanDecision, reviewPlan } from "./sync-plan";
 import type { CommunicationData } from "./types";
@@ -412,6 +420,20 @@ async function deletedInThisVersion(ctx: SyncContext, path: string, content: Arr
 }
 
 /**
+ * Where a note deleted in the cloud is here now: renamed since the deletion was
+ * planned (alone or with its folder), it is deleted at its new name. At the old
+ * one nothing was left to delete, and the note stayed here, gone in the cloud.
+ * A deletion held back at the old name stays held.
+ */
+function deletedNoteNow(ctx: SyncContext, planned: string, fileId: string, decision: PlanDecision): string {
+    if (ctx.index[planned]?.fileId === fileId || !decision.allows("delete-local", planned)) return planned;
+    const now = Object.entries(ctx.index).find(([, e]) => e.fileId === fileId)?.[0];
+    if (!now || now === ctx.pluginDataPath) return planned;
+    ctx.recentlyDeletedFromRemote.add(now);
+    return now;
+}
+
+/**
  * Apply a deletion made on another device. If the local file changed since our
  * last sync (an edit made here, or a brand-new note created at the same path),
  * the edit wins: the file is kept and uploaded again as a new file instead of
@@ -478,12 +500,6 @@ async function applyRemoteDeletion(ctx: SyncContext, path: string, decision: Pla
     return true;
 }
 
-/**
- * How long a deletion of our own upload waits for the deleting device's mark when
- * the shared index does not change meanwhile (a build without marks, or a device
- * that was closed before uploading its index).
- */
-const DELETION_MARK_WAIT_MS = 10 * 60 * 1000;
 /** fileId -> hash of the shared index when we started waiting for its deletion mark */
 const deletionWaitIndex = new CtxState<Map<string, string>>(
     "deletionWaitIndex",
@@ -500,6 +516,9 @@ const deletionWaitIndex = new CtxState<Map<string, string>>(
  *   as a new file (an edit wins over a deletion, as everywhere else);
  * - any other version (ours, or a later one built on it): delete here as well;
  * - no mark yet: its index upload may still be on its way, wait for it.
+ * A new note of ours replaced nothing: a device that deleted it knowingly left a
+ * mark. Without one after the wait, nobody deleted it as such (it landed in a
+ * folder another device removed right after its last check): it is kept.
  */
 async function weighRemoteDeletion(
     ctx: SyncContext,
@@ -515,8 +534,9 @@ async function weighRemoteDeletion(
     const replaced = [entry.lastAction === "push" ? entry.ancestorHash : undefined, ctx.localIndex[path]?.ownPushBase]
         .filter((h): h is string => !!h && h.toLowerCase() !== entry.hash!.toLowerCase())
         .map((h) => h.toLowerCase());
-    if (replaced.length === 0) return "delete";
     const mark = deletionMarkOf(ctx, fileId);
+    const newNote = replaced.length === 0;
+    if (newNote && mark) return "delete";
     const waits = deletionWaitIndex.get(ctx) ?? new Map<string, string>();
     if (mark) {
         waits.delete(fileId);
@@ -551,10 +571,16 @@ async function weighRemoteDeletion(
     const indexMoved = startedWith !== undefined && indexHash !== undefined && indexHash !== startedWith;
     if (!indexMoved && now - entry.remoteDeletionSeenAt < DELETION_MARK_WAIT_MS) return "wait";
     // The shared index changed without a mark (or we waited long enough): the
-    // deleting device leaves none. Delete as before.
+    // deleting device leaves none. Delete as before, but a new note of ours: no
+    // device deleted it as such (gone with a folder removed after its last check).
     waits.delete(fileId);
     delete entry.remoteDeletionSeenAt;
-    return "delete";
+    if (!newNote) return "delete";
+    delete ctx.index[path];
+    delete ctx.localIndex[path];
+    ctx.dirtyPaths.set(path, Date.now());
+    await ctx.log(`[Smart Pull] ${path} went from the cloud with no device deleting it. Keeping it and uploading it again.`, "warn");
+    return "kept";
 }
 
 /** The version we last know of in the cloud is our own upload (confirmed or not). */
@@ -602,7 +628,9 @@ async function settleWaitingDeletions(ctx: SyncContext): Promise<boolean> {
         step: "pull",
         changes: settled.map((path) => ({ action: "delete-local", path, kind: "file" })),
     });
-    for (const path of settled) {
+    for (const planned of settled) {
+        // Renamed here while the deletion was reviewed: deleted where it is now
+        const path = deletedNoteNow(ctx, planned, waiting.find(([p]) => p === planned)![1].fileId, decision);
         try {
             if (await applyRemoteDeletion(ctx, path, decision)) {
                 ctx.logger.markActionTaken();
@@ -752,9 +780,29 @@ function buildForbiddenRemoteCleanupTasks(
  */
 export async function smartPull(ctx: SyncContext): Promise<boolean> {
     try {
-        return await pullChanges(ctx);
+        // Folder changes come through the change feed. Without it (first sync of this
+        // device, the feed's cursor lost, an index with no file yet: the pull compares
+        // the file index instead) the folder tree is listed, after the pull took its
+        // cursor: a folder change after the listing is in the feed then. Owed until a
+        // listing succeeds (a pull or listing that failed tries again next sync).
+        if (!ctx.startPageToken || Object.keys(ctx.index).length === 0) await oweFolderListing(ctx);
+        const changed = await pullChanges(ctx);
+        await reconcileFolderTree(ctx);
+        return changed;
     } finally {
-        await removeVacatedFolders(ctx);
+        await removeFoldersGoneFromCloud(ctx);
+        await makeFoldersNotMade(ctx);
+        const inCloud = knownCloudFolders(ctx);
+        // Kept as well: a folder made or moved here and not pushed yet (emptied by
+        // this pull, the user's folder went with the cloud's notes, and a pending
+        // move of a cloud folder there was lost: the old one stayed in the cloud)
+        await removeVacatedFolders(
+            ctx,
+            (f) =>
+                !!inCloud?.has(ctx.caseInsensitiveFs ? pathKey(f) : f) ||
+                ctx.pendingFolderMoves.has(f) ||
+                ctx.dirtyPaths.has(f),
+        );
     }
 }
 
@@ -1085,8 +1133,12 @@ export async function pullViaChangesAPI(
     firstPage?: CloudChanges,
 ): Promise<boolean> {
     if (!ctx.startPageToken) {
+        await oweFolderListing(ctx);
         ctx.startPageToken = await ctx.adapter.getStartPageToken!();
         await saveIndex(ctx);
+        // Folder changes before the new cursor are not in the feed: the tree is listed
+        // after it (a folder made in between is then in both, which is harmless)
+        await reconcileFolderTree(ctx);
     }
 
     let hasTotalChanges = false;
@@ -1273,8 +1325,14 @@ export async function pullViaChangesAPI(
                 // Where the note is listed here now: the stored path is the cloud's name
                 // when the change came in, which our own move (pushed since) has left.
                 // Dropped as stale, the other device's version was never pulled here.
-                const path = Object.entries(ctx.index).find(([, e]) => e.fileId === r.file.id)?.[0] ?? r.file.path;
+                const indexedAt = Object.entries(ctx.index).find(([, e]) => e.fileId === r.file.id)?.[0];
+                let path = indexedAt ?? r.file.path;
                 const meta = await ctx.adapter.getFileMetadataById(r.file.id, path);
+                // Never pulled here, and its folder moved since (by a push of ours or
+                // another device's; the change feed lists the folder only): pulled
+                // where it is now. At the stored path, the note made the old folder
+                // here again, the moved one went without it.
+                if (!indexedAt && meta && basename(meta.path) === basename(path) && meta.path !== path) path = meta.path;
                 if (path !== file.path) file = { ...file, path };
                 if (!meta) {
                     ok = true; // gone remotely: its removal arrives as a change of its own
@@ -1710,6 +1768,7 @@ async function processChangePage(
     for (const [p, entry] of Object.entries(ctx.index)) {
         if (entry.fileId) localIdToPath.set(entry.fileId, p);
     }
+    await followFolderChanges(ctx, changes);
     changes = [...changes, ...(await notesMovedWithFolders(ctx, changes, localIdToPath))];
 
     // Files this batch moves to a different name. A rename onto a name that one of
@@ -1748,18 +1807,22 @@ async function processChangePage(
                 localDeletions.push(pathToDelete);
                 tasks.push(async () => {
                     try {
+                        // Renamed here since the page was planned (alone or with its
+                        // folder): deleted where it is now. At the old name nothing was
+                        // left to delete, and the note stayed here (gone in the cloud).
+                        const at = deletedNoteNow(ctx, pathToDelete, change.fileId, decision);
                         // Another file of this page took the name meanwhile (the deleted
                         // one had already left it here): that file is not what was deleted.
-                        const holder = ctx.index[pathToDelete]?.fileId;
+                        const holder = ctx.index[at]?.fileId;
                         if (holder && holder !== change.fileId) {
-                            await ctx.log(`[Smart Pull] ${pathToDelete} now holds another file. Not deleting it.`, "debug");
+                            await ctx.log(`[Smart Pull] ${at} now holds another file. Not deleting it.`, "debug");
                             return;
                         }
-                        if (!(await applyRemoteDeletion(ctx, pathToDelete, decision))) return;
+                        if (!(await applyRemoteDeletion(ctx, at, decision))) return;
                         ctx.logger.markActionTaken();
                         completed.count++;
-                        await ctx.log(`[Smart Pull] Deleted: ${pathToDelete}`, "info");
-                        await ctx.notify("noticeFileTrashed", basename(pathToDelete));
+                        await ctx.log(`[Smart Pull] Deleted: ${at}`, "info");
+                        await ctx.notify("noticeFileTrashed", basename(at));
                     } catch (e) {
                         await ctx.log(
                             `[Smart Pull] Delete failed: ${pathToDelete} - ${String(e)}`,

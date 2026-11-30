@@ -216,7 +216,7 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
     async ensureFoldersExist(
         folderPaths: string[],
         onProgress?: (current: number, total: number, name: string) => void,
-    ): Promise<void> {
+    ): Promise<Record<string, string>> {
         return this.pathResolver.ensureFoldersExist(folderPaths, onProgress);
     }
     async getFolderIdByName(name: string, parentId?: string): Promise<string | null> {
@@ -765,8 +765,16 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
         }
 
         // A folder in this page was renamed, moved or deleted: paths cached from it
-        // are stale for every item below it (their own changes are not listed)
-        if ((data.changes || []).some((c) => c.file?.mimeType === "application/vnd.google-apps.folder")) {
+        // are stale for every item below it (their own changes are not listed). A
+        // deleted folder comes as a removal without its type: a cached folder id
+        // tells. Kept, uploads went into the deleted folder (404) on every sync.
+        if (
+            (data.changes || []).some(
+                (c) =>
+                    c.file?.mimeType === "application/vnd.google-apps.folder" ||
+                    ((c.removed || c.file?.trashed) && this.pathResolver.holdsFolderId(c.fileId)),
+            )
+        ) {
             this.pathResolver.forgetPaths();
         }
 
@@ -880,6 +888,54 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
 
         await walk(rootId, "");
         return files;
+    }
+
+    /**
+     * Every folder of the vault (paths relative to the vault folder), read with one
+     * query for all folders instead of one listing per folder. The drive.file scope
+     * shows only what this app made, so the query returns little besides the vault.
+     */
+    async listFolders(): Promise<CloudFile[]> {
+        await this.pathResolver.ensureRootFolders();
+        const rootId = this.pathResolver.vaultRootId;
+        if (!rootId) throw new Error("Vault root not initialized");
+        const all: DriveFile[] = [];
+        let pageToken: string | undefined = undefined;
+        do {
+            const query = `mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
+            const url: string =
+                `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=nextPageToken,files(id,name,mimeType,modifiedTime,parents)&pageSize=1000` +
+                (pageToken ? `&pageToken=${pageToken}` : "");
+            const data = (await (await this.http.fetchWithAuth(url)).json()) as DriveFileList;
+            all.push(...(data.files ?? []));
+            pageToken = data.nextPageToken;
+        } while (pageToken);
+        const children = new Map<string, DriveFile[]>();
+        for (const f of all) {
+            for (const parent of f.parents ?? []) {
+                const list = children.get(parent);
+                if (list) list.push(f);
+                else children.set(parent, [f]);
+            }
+        }
+        const out: CloudFile[] = [];
+        const seen = new Set<string>();
+        const walk = (id: string, prefix: string) => {
+            for (const f of children.get(id) ?? []) {
+                if (seen.has(f.id)) continue;
+                seen.add(f.id);
+                const path = prefix ? `${prefix}/${f.name}` : f.name;
+                out.push({ id: f.id, path, mtime: new Date(f.modifiedTime).getTime(), size: 0, kind: "folder" });
+                walk(f.id, path);
+            }
+        };
+        walk(rootId, "");
+        // Listed when the change feed starts anew: folder moves before it are not
+        // listed there, so paths cached from before may be stale (as when the feed
+        // tells of a folder change). Kept, an upload went into a folder another
+        // device had moved away, under its new name, and the old place was lost.
+        this.pathResolver.forgetPaths();
+        return out;
     }
 
     // === History & Revisions Support ===

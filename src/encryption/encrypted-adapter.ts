@@ -166,7 +166,7 @@ export class EncryptedAdapter implements CloudAdapter {
     async ensureFoldersExist(
         folderPaths: string[],
         onProgress?: (current: number, total: number, name: string) => void,
-    ): Promise<void> {
+    ): Promise<Record<string, string> | void> {
         return this.baseAdapter.ensureFoldersExist(folderPaths, onProgress);
     }
 
@@ -189,6 +189,11 @@ export class EncryptedAdapter implements CloudAdapter {
 
     async listFiles(folderId?: string): Promise<CloudFile[]> {
         return this.baseAdapter.listFiles(folderId);
+    }
+
+    get listFolders(): (() => Promise<CloudFile[]>) | undefined {
+        const base = this.baseAdapter;
+        return base.listFolders ? () => base.listFolders!() : undefined;
     }
 
     // === History Support (delegated to base adapter with decryption) ===

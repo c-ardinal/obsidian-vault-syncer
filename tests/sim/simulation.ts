@@ -32,6 +32,7 @@ import { SimDevice, isInternalPath } from "./sim-device";
 import type { FsPersonality } from "./sim-vault";
 import { createSimCryptoEngine } from "./sim-crypto";
 import { MassChangeGuard } from "../../src/sync-manager/mass-change-guard";
+import { DELETION_MARK_WAIT_MS } from "../../src/sync-manager/change-peek";
 
 // ───────────────────────── Config ─────────────────────────
 
@@ -83,6 +84,12 @@ export interface SimConfig {
     deletes?: boolean;
     /** Devices also rename whole folders (notes inside keep their content) */
     folderRenames?: boolean;
+    /**
+     * Folders as such: devices also make empty folders, move folders under another
+     * parent and delete empty ones. The folder tree of every device is checked
+     * against the cloud's (Drive only: the path-keyed store has no folders).
+     */
+    folderOps?: boolean;
     /** Users change settings during the run */
     settingChanges?: SettingChangeConfig;
     /** "Ask before deleting many files" is on; the user sometimes holds the deletions */
@@ -118,6 +125,9 @@ export const DEFAULT_CONFIG: Omit<SimConfig, "name" | "seed"> = {
 
 // ───────────────────────── Plan ─────────────────────────
 
+/** Folders the folderOps runs make (empty at first; notes may land in some) */
+const FOLDER_SET = ["empty", "archive/box", "archive/box/inner", "notes/sub/deep", "inbox"];
+
 export type Action =
     | { t: number; dev: string; kind: "join" }
     | { t: number; dev: string; kind: "create"; fid: string; path: string; binary?: boolean }
@@ -130,7 +140,8 @@ export type Action =
     | { t: number; dev: string; kind: "restart" }
     | { t: number; dev: string; kind: "setting"; key: keyof SyncManagerSettings; value: unknown }
     | { t: number; dev: string; kind: "deleteFolder"; folder: string }
-    | { t: number; dev: string; kind: "renameFolder"; from: string; to: string };
+    | { t: number; dev: string; kind: "renameFolder"; from: string; to: string }
+    | { t: number; dev: string; kind: "createFolder"; folder: string };
 
 const EPOCH = Date.UTC(2026, 0, 1, 0, 0, 0);
 
@@ -186,6 +197,11 @@ export function generatePlan(cfg: SimConfig): Action[] {
             weights.deleteFolder = 0.25;
         }
         if (cfg.folderRenames) weights.renameFolder = 0.5;
+        if (cfg.folderOps) {
+            weights.createFolder = 0.8;
+            weights.renameFolder = 1;
+            weights.deleteFolder = 0.5;
+        }
         const kind = rng.weighted<string>(weights);
 
         switch (kind) {
@@ -228,7 +244,15 @@ export function generatePlan(cfg: SimConfig): Action[] {
                 plan.push({ t, dev, kind: "delete", pick: rng.next() });
                 break;
             case "deleteFolder":
-                plan.push({ t, dev, kind: "deleteFolder", folder: rng.pick(["notes/sub", "archive", "assets"]) });
+                plan.push({
+                    t,
+                    dev,
+                    kind: "deleteFolder",
+                    folder: rng.pick(cfg.folderOps ? [...FOLDER_SET, "notes/sub", "archive", "assets"] : ["notes/sub", "archive", "assets"]),
+                });
+                break;
+            case "createFolder":
+                plan.push({ t, dev, kind: "createFolder", folder: rng.pick(FOLDER_SET) });
                 break;
             case "editBinary":
                 plan.push({ t, dev, kind: "editBinary", pick: rng.next(), version: i });
@@ -240,6 +264,16 @@ export function generatePlan(cfg: SimConfig): Action[] {
                     ["notes/sub", "notes/moved"],
                     ["archive", "Archive 2"],
                     ["assets", "media/assets"],
+                    // Moves under another parent (and empty folders moved)
+                    ...(cfg.folderOps
+                        ? [
+                              ["notes/sub", "archive/sub"],
+                              ["archive/box", "notes/box"],
+                              ["empty", "archive/empty"],
+                              ["archive/box/inner", "inner"],
+                              ["notes/sub/deep", "deep"],
+                          ]
+                        : []),
                 ]);
                 const [from, to] = rng.chance(0.5) ? pair : [pair[1], pair[0]];
                 plan.push({ t, dev, kind: "renameFolder", from, to });
@@ -547,6 +581,66 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
     const movedPastSomeScope = new Set<string>();
     /** Paths each note was moved to (fid -> paths), for movedPastSomeScope on later scope changes */
     const movedTo = new Map<string, Set<string>>();
+    /** Folders users made (directly or by putting a note there) and took away, in order */
+    const folderEvents: {
+        at: number;
+        dev: string;
+        kind: "add" | "remove";
+        path: string;
+        inCloud?: number;
+        /** add: the cloud folder at the path then, which is not the one made (see folderAdded) */
+        cloudId?: string;
+        /** remove: the folder left the cloud since */
+        left?: boolean;
+        /**
+         * remove: a note came back into the folder (in the cloud after it left there,
+         * or into the remover's vault before its removal was pushed): back for that
+         * note, as an edit wins over a deletion
+         */
+        heldNote?: boolean;
+    }[] = [];
+    const cloudFolderId = (path: string) => cloud.driveServer?.vaultItems().get(path + "/")?.id;
+    const ancestorsOf = (p: string) => {
+        const parts = p.split("/");
+        return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
+    };
+    const folderAdded = (dev: string, paths: string[]) => {
+        for (const path of paths) {
+            // Made again where this device moved or deleted a folder, before a sync of
+            // it pushed that: the cloud folder at the path is not the one made (that
+            // push moves it away, the one made comes there after)
+            const id = cloudFolderId(path);
+            const syncedSince = (t: number) => devices.get(dev)?.completedSyncs.some((x) => x.start >= t) ?? false;
+            const unpushed =
+                id !== undefined &&
+                folderEvents.some((e) => e.kind === "remove" && e.dev === dev && e.path === path && !syncedSince(e.at));
+            folderEvents.push({ at: Date.now(), dev, kind: "add", path, ...(unpushed ? { cloudId: id } : {}) });
+        }
+    };
+    const folderRemoved = (dev: string, path: string) =>
+        folderEvents.push({ at: Date.now(), dev, kind: "remove", path });
+    // When each folder made by a user was first in the cloud (pushed, or there already)
+    if (cfg.driveServer) {
+        const logCall = cloud.onCall;
+        cloud.onCall = (c) => {
+            logCall?.(c);
+            if (c.outcome !== "ok" || !MUTATING_METHODS.has(c.method)) return;
+            const items = cloud.driveServer!.vaultItems();
+            for (const e of folderEvents) {
+                if (e.kind === "remove") {
+                    if (e.heldNote) continue;
+                    const under = (k: string) => k.startsWith(e.path + "/");
+                    if (!e.left) e.left = !items.has(e.path + "/");
+                    else e.heldNote = [...items].some(([k, v]) => !v.folder && under(k));
+                    if (!e.heldNote) e.heldNote = Object.keys(devices.get(e.dev)?.userFiles() ?? {}).some(under);
+                    continue;
+                }
+                if (e.inCloud !== undefined) continue;
+                const id = items.get(e.path + "/")?.id;
+                if (id !== undefined && id !== e.cloudId) e.inCloud = Date.now();
+            }
+        };
+    }
     const fidsIn = (c: string) => {
         const b = binaryMarker(c);
         return [...fidsOf(c), ...(b ? [b.fid] : [])];
@@ -602,6 +696,7 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
                         : initialContent(a.fid, devNames, !!cfg.windowsLineEndings && dev.fs === "windows"),
                 );
                 if (applied) {
+                    folderAdded(a.dev, ancestorsOf(path));
                     createdFids.add(a.fid);
                     if (a.binary) expectedBinary[a.fid] = "0";
                     if (ignoredOn(dev, path)) everIgnored.add(a.fid);
@@ -684,10 +779,12 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
             }
             case "deleteFolder": {
                 const inside = Object.entries(dev.userFiles()).filter(([p]) => p.startsWith(a.folder + "/"));
-                if (!inside.length) {
+                const emptyFolder = !!cfg.folderOps && (await dev.isFolder(a.folder));
+                if (!inside.length && !emptyFolder) {
                     applied = false;
                     break;
                 }
+                folderRemoved(a.dev, a.folder);
                 for (const [p, c] of inside) {
                     const bin = binaryMarker(c);
                     const fids = [...fidsOf(c), ...(bin ? [bin.fid] : [])];
@@ -697,13 +794,30 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
                 log(a.dev, `USER delete folder ${a.folder} (${inside.length} files)`);
                 break;
             }
+            case "createFolder": {
+                const folder = (await dev.diskPath(a.folder + "/x")).slice(0, -2);
+                applied = await dev.userCreateFolder(folder);
+                if (applied) folderAdded(a.dev, [...ancestorsOf(a.folder), a.folder]);
+                log(a.dev, `USER create folder ${a.folder}${applied ? "" : " [skipped]"}`);
+                break;
+            }
             case "renameFolder": {
                 const inside = Object.entries(dev.userFiles()).filter(([p]) => p.startsWith(a.from + "/"));
-                if (!inside.length) {
+                if (!inside.length && !(cfg.folderOps && (await dev.isFolder(a.from)))) {
                     applied = false;
                     break;
                 }
+                // Not into itself, and not over a folder there already
+                if (a.to.startsWith(a.from + "/")) {
+                    applied = false;
+                    break;
+                }
+                const subfolders = cfg.folderOps ? (await dev.userFolders()).filter((f) => f.startsWith(a.from + "/")) : [];
                 applied = await dev.userRenameFolder(a.from, a.to);
+                if (applied && cfg.folderOps) {
+                    folderRemoved(a.dev, a.from);
+                    folderAdded(a.dev, [...ancestorsOf(a.to), a.to, ...subfolders.map((f) => a.to + f.slice(a.from.length))]);
+                }
                 if (applied) {
                     for (const [p, c] of inside) {
                         const bin = binaryMarker(c);
@@ -735,6 +849,7 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
                 const movedOut = !ignoredOn(dev, from) && ignoredOn(dev, to);
                 const ids = fidsIn(dev.read(from) ?? "");
                 applied = await dev.userRename(from, to);
+                if (applied) folderAdded(a.dev, ancestorsOf(to));
                 if (applied && (movedOut || ignoredOn(dev, from))) ids.forEach((f) => everIgnored.add(f));
                 // Moved out of what this device syncs: deleted for the other devices
                 if (applied && movedOut) ids.forEach((f) => movedOutOfScope.set(f, a.dev));
@@ -746,6 +861,76 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
             }
         }
         applied ? opStats.applied++ : opStats.skipped++;
+    };
+
+    /**
+     * The folder tree (Drive keeps folders as items): every device has the cloud's
+     * folders, no folder twice in the cloud, and no folder that users moved or
+     * deleted is back (a move that behaved like a copy) unless someone put
+     * something there that the remover could not have seen.
+     */
+    const checkFolders = async () => {
+        const items = cloud.driveServer!.vaultItems();
+        const hidden = (p: string) => p.split("/").some((part) => part.startsWith("."));
+        const cloudFolders = [...items.keys()].filter((k) => k.endsWith("/")).map((k) => k.slice(0, -1)).filter((p) => !hidden(p));
+        for (const p of cloudFolders) {
+            if (/ #\d+$/.test(p.split("/").pop()!)) fail("FOLDER_DUPLICATE", `the cloud holds folder ${p.replace(/ #\d+$/, "")} twice`);
+        }
+        const cloudFiles = [...items.keys()].filter((k) => !k.endsWith("/"));
+        for (const d of devices.values()) {
+            const fold = (p: string) => {
+                const q = d.fs === "macos" ? p.normalize("NFC") : p;
+                return d.fs === "windows" || d.fs === "macos" ? q.toLowerCase() : q;
+            };
+            const files = Object.keys(d.userFiles());
+            // A folder holding a file only this device has (conflict copy, a file left
+            // out of the sync) stays here whatever the cloud does
+            const holdsLocalOnly = (f: string) =>
+                files.some((p) => p.startsWith(f + "/") && (CONFLICT_RE.test(p) || ignoredOn(d, p)));
+            const allLocal = (await d.userFolders()).filter((f) => !ignoredOn(d, f));
+            const keptHere = new Set(allLocal.filter(holdsLocalOnly).map(fold));
+            const local = new Set(allLocal.map(fold).filter((f) => !keptHere.has(f)));
+            const remote = new Set(
+                cloudFolders.filter((f) => !ignoredOn(d, f) && !/ #\d+$/.test(f)).map(fold).filter((f) => !keptHere.has(f)),
+            );
+            const missing = [...remote].filter((f) => !local.has(f));
+            const extra = [...local].filter((f) => !remote.has(f));
+            if (missing.length || extra.length) {
+                fail(
+                    "FOLDER_DIVERGED",
+                    `${d.name} folders differ from cloud: ${[...missing.map((f) => `missing ${f}`), ...extra.map((f) => `extra ${f}`)].slice(0, 6).join("; ")}`,
+                );
+            }
+        }
+        if (!cfg.folderOps) return;
+        // Had device `who` seen, by `at`, the folder a user made (in the cloud by then,
+        // and a sync of `who` began after)? One never pushed (its mark lost with a
+        // restart, found by a later scan) it could not have seen.
+        // The folder made is in the cloud once a sync of its device ran after (another
+        // device's folder at the path, there before, is not it: a device offline all
+        // along kept its own folder)
+        const seen = (e: (typeof folderEvents)[number], who: string, at: number) => {
+            if (e.inCloud === undefined) return false;
+            const pushed = devices.get(e.dev)!.completedSyncs.find((x) => x.ran && x.start >= e.at);
+            if (!pushed) return false;
+            const from = Math.max(e.inCloud, pushed.start);
+            return devices.get(who)!.completedSyncs.some((x) => x.ran && x.start >= from && x.end <= at);
+        };
+        const touches = (e: (typeof folderEvents)[number], f: string) =>
+            e.path === f || (e.kind === "remove" && f.startsWith(e.path + "/"));
+        for (const f of cloudFolders) {
+            if (cloudFiles.some((p) => p.startsWith(f + "/"))) continue; // holds notes: their checks apply
+            const history = folderEvents.filter((e) => touches(e, f));
+            const last = history[history.length - 1];
+            if (!last || last.kind !== "remove") continue;
+            // Back with a note that won over the deletion, then left by it: no folder revived
+            if (last.heldNote) continue;
+            // A folder made inside it that the remover had not seen keeps it (as a
+            // note made there meanwhile would)
+            const inside = folderEvents.filter((e) => e.kind === "add" && e.path.startsWith(f + "/") && cloudFolders.includes(e.path));
+            const unseenAdd = [...history, ...inside].some((e) => e.kind === "add" && e.dev !== last.dev && !seen(e, last.dev, last.at));
+            if (!unseenAdd) fail("FOLDER_REVIVED", `${f} is in the cloud again after ${last.dev} moved or deleted it`);
+        }
     };
 
     const stats: Record<string, unknown> = { ops: opStats };
@@ -799,6 +984,7 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
         let quiet = false;
         let round = 0;
         const idleCalls: Record<string, number> = {};
+        let waitedForMarks = false;
         if (failures.length === 0) {
             for (round = 1; round <= cfg.maxQuiesceRounds; round++) {
                 log("SIM", `=== ROUND ${round} ===`);
@@ -806,6 +992,7 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
                 for (const d of devices.values()) {
                     const callsBefore = cloud.calls.length;
                     const filesBefore = JSON.stringify(d.userFiles());
+                    const foldersBefore = JSON.stringify(await d.userFolders());
                     const settingsBefore = JSON.stringify(d.settings);
                     const r = await drive(d.startSync("manual-sync"), 15 * 60_000);
                     if (r !== "ok") {
@@ -824,7 +1011,11 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
                     const mutated = calls.filter(
                         (c) => c.outcome === "ok" && MUTATING_METHODS.has(c.method) && !isEngineBookkeeping(c.arg),
                     );
-                    if (mutated.length > 0 || JSON.stringify(d.userFiles()) !== filesBefore) {
+                    if (
+                        mutated.length > 0 ||
+                        JSON.stringify(d.userFiles()) !== filesBefore ||
+                        JSON.stringify(await d.userFolders()) !== foldersBefore
+                    ) {
                         changed = true;
                     }
                     // Settings that arrived with this sync are acted on by the next one
@@ -841,6 +1032,20 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
                     // Still holding work back (a missing file waits a few seconds for a
                     // late rename event): not quiet yet.
                     if ((d.describe() as { dirtyPaths: string[] }).dirtyPaths.length > 0) changed = true;
+                    // A change the pull could not apply (a page read before the file
+                    // was deleted, its download then not found) is retried next sync
+                    if ((d.describe() as { pendingPulls: string[] }).pendingPulls.length > 0) changed = true;
+                    // A deletion of its own upload waits for the deleting device's mark
+                    // (decided once the wait is over): not quiet yet, and time goes on
+                    if ((d.describe() as { waitingDeletions: string[] }).waitingDeletions.length > 0) {
+                        changed = true;
+                        waitedForMarks = true;
+                    }
+                }
+                // Devices left open: the wait for deletion marks runs out meanwhile
+                if (waitedForMarks) {
+                    waitedForMarks = false;
+                    vi.setSystemTime(Date.now() + DELETION_MARK_WAIT_MS + 1);
                 }
                 if (failures.length) break;
                 if (!changed) {
@@ -925,6 +1130,8 @@ export async function runSimulation(cfg: SimConfig, planOverride?: Action[]): Pr
             const diff = diffMaps(cloudView, local);
             if (diff.length) fail("DIVERGED", `${d.name} differs from cloud: ${diff.slice(0, 5).join("; ")}`);
         }
+
+        if (cfg.driveServer) await checkFolders();
 
         // Content oracles (evaluated on the cloud = agreed final state)
         const byFid = new Map<string, string[]>();
