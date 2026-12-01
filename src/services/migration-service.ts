@@ -971,7 +971,7 @@ export class MigrationService {
         // 3. Upload vault-lock.vault AND remote-index.json to the TEMP folder BEFORE swapping
         // This ensures the new vault is valid as soon as it takes the primary name.
         const tempBaseAdapter = tempEncryptedAdapter.getBaseAdapter?.() ?? tempEncryptedAdapter;
-        if (lockBlob) await this.lockService.uploadLockFileToAdapter(tempBaseAdapter, lockBlob);
+        const promotedLockId = lockBlob ? await this.lockService.uploadLockFileToAdapter(tempBaseAdapter, lockBlob) : null;
 
         // Also save the current index state (as encrypted) to the temp folder
         const indexContent = new TextEncoder().encode(
@@ -1051,6 +1051,7 @@ export class MigrationService {
 
             // Critical step — failure triggers recovery below
             await this.lockService.renameFolder(tempId, vaultName);
+            this.lockService.folderPromoted(promotedLockId);
             await this.ctx.log(`[Migration] Renamed temp to ${vaultName}`, "info");
         } catch (error) {
             await this.ctx.log(

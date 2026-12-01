@@ -182,12 +182,24 @@ export class VaultLockService {
         return blob;
     }
 
-    async uploadLockFileToAdapter(adapter: CloudAdapter, blob: string): Promise<void> {
+    /** Returns the cloud id of the vault-lock written */
+    async uploadLockFileToAdapter(adapter: CloudAdapter, blob: string): Promise<string | null> {
         const content = new TextEncoder().encode(blob).buffer;
         const existing = await adapter.getFileMetadata(vaultLockPath());
         const file = await adapter.uploadFile(vaultLockPath(), content, Date.now(), existing?.id);
         if (adapter === this.baseAdapter && file?.id) this.lockFileId = file.id;
         await this.keepCopy(blob);
+        return file?.id ?? null;
+    }
+
+    /**
+     * The folder this device prepared (a conversion, a rebuild, a stop) is the
+     * vault folder now: its vault-lock (null: none, a vault without the add-on)
+     * is the one whose removal this device notices from now on. Ids stay the
+     * same when a folder is renamed.
+     */
+    folderPromoted(lockFileId: string | null): void {
+        this.lockFileId = lockFileId;
     }
 
     async uploadLockFile(blob: string): Promise<void> {

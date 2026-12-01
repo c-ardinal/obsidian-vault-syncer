@@ -61,6 +61,7 @@ function createMockLockService() {
         removeMigrationLock: vi.fn(),
         getMigrationLock: vi.fn(async () => null),
         uploadLockFileToAdapter: vi.fn(),
+        folderPromoted: vi.fn(),
         getFolderId: vi.fn(async (name: string) => {
             if (name.includes("Temp")) return "temp-folder-id";
             if (name.includes("Backup")) return null;

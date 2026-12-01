@@ -332,6 +332,26 @@ describe("the vault-lock missing, the files still there (R2)", () => {
         await t.sync(a.dev);
     });
 
+    for (const how of ["converted", "rebuilt"] as const) {
+        it(`the device that ${how} the vault puts its copy back too`, async () => {
+            const { t, a, b } = await converted();
+            if (how === "rebuilt") {
+                await t.remove(t.vaultFolder()!.id);
+                await a.dev.restart();
+                await t.rebuild(a, "addon", "new-pw");
+                await t.unlock(a, "new-pw");
+            }
+            // The converting device never looked the lock up since it wrote it
+            for (let i = 0; i < 2; i++) await t.sync(a.dev);
+            await t.remove(t.lockItem()!.id);
+            await t.sync(a.dev);
+            expect(t.lockItem()).toBeDefined();
+            await b.dev.restart();
+            await t.unlock(b, how === "rebuilt" ? "new-pw" : PASSWORD);
+            expect(b.engine.key).toBe(a.engine.key);
+        });
+    }
+
     it("a damaged lock is moved to the cloud's trash with the old folder when the vault is built anew", async () => {
         const { t, a, b } = await converted();
         const oldFolder = t.vaultFolder()!.id;
