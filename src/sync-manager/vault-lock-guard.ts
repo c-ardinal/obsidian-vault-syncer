@@ -1,5 +1,32 @@
 import type { SyncContext } from "./context";
-import { VaultKeyChangedError, VaultMadePlainError } from "./vault-folder";
+import { VaultConvertedError, VaultKeyChangedError, VaultMadePlainError } from "./vault-folder";
+
+/**
+ * The vault folder was replaced by another one: before anything of this device
+ * goes into it, it must be one this device can use as it is. Throws when it is
+ * not (the sync stops, and nothing waiting here goes into it).
+ */
+export async function checkNewVaultFolder(ctx: SyncContext): Promise<void> {
+    // A converted vault this device has not unlocked: its files cannot be read as
+    // they are. The sync stops here, and the check before the next sync finds the
+    // vault-lock and asks for it.
+    if (!ctx.e2eeEnabled && (await ctx.vaultLockService?.checkForLockFile())) {
+        throw new VaultConvertedError();
+    }
+    if (!ctx.e2eeEnabled) return;
+    await checkAddonVaultFolder(ctx);
+    // A converted vault whose folder was deleted or renamed by hand is rebuilt by
+    // the devices; the lock went with the old folder
+    if (!ctx.vaultLockService?.restoreLockFileIfMissing) return;
+    const lock = await ctx.vaultLockService.restoreLockFileIfMissing();
+    if (lock === "restored") {
+        await ctx.log("[Vault Folder] The new folder had no vault-lock: restored it from this device's copy.", "warn");
+    } else if (lock === "lost") {
+        throw new Error(
+            "The cloud vault folder was replaced by one without a vault-lock, and this device holds no copy of it. Nothing is uploaded: open the add-on's settings on a device that was unlocked before.",
+        );
+    }
+}
 
 /**
  * The vault folder was replaced and this device uses the add-on: before its

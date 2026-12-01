@@ -429,6 +429,35 @@ describe("the vault made plain on another device (R3)", () => {
     });
 });
 
+describe("background transfers waiting while the vault changes elsewhere", () => {
+    it("a large file waiting here never goes into the vault made plain before the user decides", async () => {
+        const { t, a, b } = await converted();
+        // A large file waits in B's background queue (on a mobile network)
+        b.dev.settings.largeFileThresholdMB = 0.0001;
+        b.dev.settings.deferLargeOnCellular = true;
+        vi.stubGlobal("navigator", { onLine: true, connection: { type: "cellular" } });
+        await b.dev.userCreate("big.md", "big ".repeat(200));
+        await t.sync(b.dev);
+        expect(Object.keys(t.keysInVault())).not.toContain("big.md");
+
+        await t.stop(a);
+        await t.sync(a.dev);
+        // Back on Wi-Fi: the queue would go on after the sync stops for the choice
+        vi.stubGlobal("navigator", { onLine: true });
+        await t.trySync(b.dev);
+        expect(t.notices.B).toContain("noticeVaultMadePlain");
+        await t.trySync(b.dev, "timer-sync");
+        expect(Object.keys(t.keysInVault())).not.toContain("big.md");
+        expect(new Set(Object.values(t.keysInVault()))).toEqual(new Set([0]));
+
+        await b.dev.sm.followPlainVault();
+        for (let i = 0; i < 2; i++) for (const x of [b, a]) await t.sync(x.dev);
+        expect(t.keysInVault()["big.md"]).toBe(0);
+        expect(filesOf(a.dev)).toEqual(filesOf(b.dev));
+        vi.unstubAllGlobals();
+    });
+});
+
 describe("a device whose vault was empty", () => {
     for (const how of ["stopped", "rebuilt"] as const) {
         it(`still checks a replaced folder (${how} on another device)`, async () => {

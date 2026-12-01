@@ -14,7 +14,6 @@ import {
     parseConversionBase,
     rememberResent,
     resentDeletedSince,
-    VaultConvertedError,
     isVaultAccessStop,
 } from "./vault-folder";
 import { REMOTE_FILES } from "./remote-layout";
@@ -37,7 +36,7 @@ import { reconcileScopeChange } from "./sync-pull";
 import { noteScopeAtSyncEnd } from "./sync-scope";
 import { CtxFlag } from "./context-state";
 import { reviewPlan } from "./sync-plan";
-import { checkAddonVaultFolder } from "./vault-lock-guard";
+import { checkNewVaultFolder } from "./vault-lock-guard";
 
 
 /**
@@ -142,6 +141,8 @@ export async function executeSmartSync(ctx: SyncContext, scanVault: boolean): Pr
     await ctx.backgroundTransferQueue.pauseAndSettle();
     beginSyncCycle(ctx);
     ctx.progress?.begin(ctx.currentTrigger);
+    /** The vault folder was replaced by one this device cannot use as it is */
+    let folderRejected = false;
     try {
         await ctx.log("=== SMART SYNC START ===", "info");
         await ctx.notify("noticeSyncing");
@@ -168,24 +169,11 @@ export async function executeSmartSync(ctx: SyncContext, scanVault: boolean): Pr
                 return meta ? await downloadRemoteIndex(ctx, meta.id) : {};
             },
             async () => {
-                // The new folder is a converted vault this device has not unlocked:
-                // its files cannot be read as they are. The sync stops here, and the
-                // check before the next sync finds the vault-lock and asks for it.
-                if (!ctx.e2eeEnabled && (await ctx.vaultLockService?.checkForLockFile())) {
-                    throw new VaultConvertedError();
-                }
-                if (ctx.e2eeEnabled) await checkAddonVaultFolder(ctx);
-                // A converted vault whose folder was deleted or renamed by hand is
-                // rebuilt by the devices; the lock went with the old folder
-                if (ctx.e2eeEnabled && ctx.vaultLockService?.restoreLockFileIfMissing) {
-                    const lock = await ctx.vaultLockService.restoreLockFileIfMissing();
-                    if (lock === "restored") {
-                        await ctx.log("[Vault Folder] The new folder had no vault-lock: restored it from this device's copy.", "warn");
-                    } else if (lock === "lost") {
-                        throw new Error(
-                            "The cloud vault folder was replaced by one without a vault-lock, and this device holds no copy of it. Nothing is uploaded: open the add-on's settings on a device that was unlocked before.",
-                        );
-                    }
+                try {
+                    await checkNewVaultFolder(ctx);
+                } catch (e) {
+                    folderRejected = true;
+                    throw e;
                 }
             },
             async () => {
@@ -327,6 +315,16 @@ export async function executeSmartSync(ctx: SyncContext, scanVault: boolean): Pr
         await ctx.log("=== SMART SYNC COMPLETED ===", "info");
         ctx.progress?.finish("ok");
     } catch (e) {
+        // The vault folder was replaced, or cannot be used as it is: transfers
+        // waiting here were planned for the old folder. None goes on when the
+        // queue starts again (the finally below): the next sync plans them
+        // again, in the new folder, once this device may use it.
+        if (folderRejected || isVaultFolderRestart(e) || isVaultAccessStop(e)) {
+            const returned = ctx.backgroundTransferQueue.returnPendingToSyncCycle(ctx);
+            if (returned > 0) {
+                await ctx.log(`[Background Transfer] ${returned} waiting transfer(s) returned to the sync: the cloud vault folder changed.`, "info");
+            }
+        }
         if (isVaultFolderRestart(e) || isVaultAccessStop(e)) {
             // Not a failure: the caller starts over with the new vault folder
             await ctx.log(`Smart Sync stopped: ${e instanceof Error ? e.message : String(e)}`, "system");

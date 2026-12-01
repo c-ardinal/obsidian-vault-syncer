@@ -171,6 +171,23 @@ export class BackgroundTransferQueue {
         this.callbacks.onQueueChange?.([]);
     }
 
+    /**
+     * The cloud vault cannot be used as it is now: the user decides first (it
+     * no longer uses the add-on, it was built with another key, its vault-lock
+     * is missing, ...). Nothing waiting here may go into it meanwhile, nor be
+     * taken from it: every waiting transfer goes back to the sync cycle, which
+     * looks at it again in the vault the user settles on. Returns how many.
+     */
+    returnPendingToSyncCycle(ctx: SyncContext): number {
+        const pending = this.queue.filter((q) => q.status === "pending");
+        for (const item of pending) {
+            if (item.direction === "push") ctx.dirtyPaths.set(item.path, Date.now());
+            if (ctx.localIndex[item.path]?.pendingTransfer) delete ctx.localIndex[item.path].pendingTransfer;
+            this.completeItem(item, "cancelled", true);
+        }
+        return pending.length;
+    }
+
     // === Status queries (for UI) ===
 
     /** Get items that are pending or actively transferring (includes inline transfers) */
@@ -696,11 +713,14 @@ export class BackgroundTransferQueue {
 
     // === Helpers ===
 
-    private completeItem(item: TransferItem, status: "completed" | "cancelled"): void {
+    private completeItem(item: TransferItem, status: "completed" | "cancelled", stillOwed = false): void {
         // A cancelled pull is handled by its own change (renamed / removed on the
         // cloud): nothing is owed any more. One cancelled for a local edit is owed
         // again by executePull itself.
-        if (item.direction === "pull" && this.ctx) settlePendingPull(this.ctx, item.fileId);
+        if (item.direction === "pull" && this.ctx) {
+            if (stillOwed) releasePendingPull(this.ctx, item.fileId);
+            else settlePendingPull(this.ctx, item.fileId);
+        }
         item.status = status;
         item.completedAt = Date.now();
         if (status === "cancelled") {
