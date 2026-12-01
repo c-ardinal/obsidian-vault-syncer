@@ -47,7 +47,7 @@ import { TransferPriority } from "./transfer-types";
 import { formatSize } from "../utils/format";
 import { basename, dirname } from "../utils/path";
 import { announceIncoming, findPathCollision, freeCollisionPath, moveIndexEntry, pathKey } from "./path-collision";
-import { resentCandidate } from "./vault-folder";
+import { knownVaultRootOf, resentCandidate, VaultFolderChangedError } from "./vault-folder";
 import { restoreRemovedLock } from "./vault-lock-guard";
 import { INTEGRITY_MIN_INDEX_SIZE_BYTES, INTEGRITY_MIN_LOCAL_FILE_COUNT } from "./constants";
 import {
@@ -954,8 +954,12 @@ async function pullChanges(ctx: SyncContext): Promise<boolean> {
         await ctx.log("[Smart Pull] No remote index found. Skipping pull.", "debug");
         // An empty vault has no index whose changes would tell that its folder was
         // replaced (converted or built anew on another device): the folder is looked
-        // up again by name at the next sync, which then checks it like any other
+        // up again by name. Another one than the folder this sync started with (and
+        // checked): the sync starts over, and checks it before anything goes in.
+        const checked = knownVaultRootOf(ctx);
         ctx.adapter.reset();
+        const now = await ctx.adapter.getVaultRootId?.();
+        if (checked && now && now !== checked) throw new VaultFolderChangedError();
         return false;
     }
 

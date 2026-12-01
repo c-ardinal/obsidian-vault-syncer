@@ -482,11 +482,16 @@ describe("a device whose vault was empty", () => {
             }
             await a.dev.userCreate("a.md", "a\n");
             await t.sync(a.dev);
-            // (the first sync may still look at the old folder; the next one finds the new)
+            const vaultKeys = new Set(Object.values(t.keysInVault()));
+            // A note made here meanwhile: the first sync finds the new folder and
+            // checks it before anything goes in (never with the old key)
+            await b.dev.userCreate("b.md", "b\n");
             await t.trySync(b.dev);
-            await t.trySync(b.dev, "timer-sync");
             expect(t.notices.B).toContain(how === "stopped" ? "noticeVaultMadePlain" : "noticeVaultKeyChanged");
             expect(t.notices.B).not.toContain("noticeE2EEDecryptFailed");
+            await t.trySync(b.dev, "timer-sync");
+            expect(Object.keys(t.keysInVault())).not.toContain("b.md");
+            expect(new Set(Object.values(t.keysInVault()))).toEqual(vaultKeys);
         });
     }
 });

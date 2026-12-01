@@ -190,11 +190,26 @@ export function isVaultAccessStop(e: unknown): boolean {
 }
 
 /**
- * True for the two ways a sync ends on purpose because the vault folder was
+ * The vault folder, looked up again by name in the middle of a sync, is another
+ * one than the folder the sync started with (and checked): the sync starts over,
+ * so that the new folder is checked before anything goes into it.
+ */
+export class VaultFolderChangedError extends Error {
+    constructor() {
+        super("The cloud vault folder is another one than at the start of this sync. The sync starts over with it.");
+        this.name = "VaultFolderChangedError";
+    }
+}
+
+/**
+ * True for the ways a sync ends on purpose because the vault folder was
  * replaced: nothing failed, the sync has to start over with the new folder.
  */
 export function isVaultFolderRestart(e: unknown): boolean {
-    return e instanceof Error && (e.name === "VaultFolderReplacedError" || e.name === "VaultConvertedError");
+    return (
+        e instanceof Error &&
+        (e.name === "VaultFolderReplacedError" || e.name === "VaultFolderChangedError" || e.name === "VaultConvertedError")
+    );
 }
 
 /**
