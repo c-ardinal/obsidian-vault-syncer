@@ -1639,7 +1639,10 @@ async function checkAddonPages(main, lang, { mobile = false } = {}) {
     await sleep(400);
 
     // Commands: the same actions are in the palette, and follow the state
-    const ids = ["e2ee-setup", "e2ee-unlock", "e2ee-change-password", "e2ee-show-recovery", "e2ee-recover"];
+    const ids = [
+        "e2ee-setup", "e2ee-unlock", "e2ee-change-password", "e2ee-show-recovery", "e2ee-recover",
+        "e2ee-recovery-options", "e2ee-stop",
+    ];
     const cmds = await main.evaluate(
         ({ id, ids }) => ids.map((c) => {
             const cmd = window.app.commands.commands[`${id}:${c}`];
@@ -1650,11 +1653,11 @@ async function checkAddonPages(main, lang, { mobile = false } = {}) {
     check(
         lang,
         `${tag}: add-on actions are commands, only start applies now`,
-        JSON.stringify(cmds) === JSON.stringify([true, false, false, false, false]),
+        JSON.stringify(cmds) === JSON.stringify([true, false, false, false, false, false, false]),
         JSON.stringify(cmds),
     );
 
-    // Locked state (set up on another device): unlock and recover, plus auto-unlock
+    // Locked state (set up on another device): unlock, recover and the other ways back, plus auto-unlock
     await main.evaluate((id) => {
         const p = window.app.plugins.plugins[id];
         p.settings.e2eeEnabled = true;
@@ -1665,8 +1668,8 @@ async function checkAddonPages(main, lang, { mobile = false } = {}) {
     const locked = st.rows.filter((r) => r.button);
     check(
         lang,
-        `${tag}: locked state offers unlock (main) and recover, and auto-unlock`,
-        locked.length === 2 && locked[0].cta && !locked[1].cta && st.rows.some((r) => r.toggle),
+        `${tag}: locked state offers unlock (main), recover and other ways back, and auto-unlock`,
+        locked.length === 3 && locked[0].cta && !locked[1].cta && !locked[2].cta && st.rows.some((r) => r.toggle),
         JSON.stringify(st.rows),
     );
     await shotSettings(page, lang, `${tag}-addon-page-locked`, target);

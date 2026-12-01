@@ -113,7 +113,8 @@ import {
     executeFullScan as _executeFullScan,
 } from "./sync-orchestration";
 import { syncErrorNotice } from "./sync-coordinator";
-import { isVaultFolderRestart } from "./vault-folder";
+import { isVaultAccessStop, isVaultFolderRestart } from "./vault-folder";
+import { isPlainIndex } from "./remote-layout";
 import { forgetReincludedFiles as _forgetReincludedFiles } from "./sync-pull";
 import { noteFullCleanupRequest } from "./sync-push";
 import { BackgroundTransferQueue } from "./background-transfer";
@@ -227,6 +228,11 @@ export class SyncManager {
      * away (install the add-on / enter the password).
      */
     public onVaultAccessRequired: () => Promise<void> = async () => {};
+    /**
+     * The cloud vault no longer uses the add-on (changed on another device) and
+     * this device still does: the user chooses (follow, or apply it again).
+     */
+    public onVaultMadePlain: () => Promise<void> = async () => {};
     private isSpinning = false;
     /** Set on macOS / iOS, whose file systems treat NFC and NFD names as one file */
     unicodeInsensitiveFs = false;
@@ -328,6 +334,13 @@ export class SyncManager {
                 await this.ensureLocalFolder(lockCopyPath());
                 await this.vault.write(lockCopyPath(), blob);
             },
+            clear: async () => {
+                if (await this.vault.exists(lockCopyPath())) await this.vault.remove(lockCopyPath());
+            },
+        };
+        this.vaultLockService.remoteIndex = {
+            path: this.pluginDataPath,
+            isPlain: async (bytes) => isPlainIndex(await this.tryDecompress(bytes)),
         };
         this.migrationService = new MigrationService(
             this.baseAdapter,
@@ -690,6 +703,57 @@ export class SyncManager {
         }
     }
 
+    /**
+     * The sync stopped because this device cannot use the vault as it is now
+     * (see isVaultAccessStop). Nothing is wrong with the sync: the user is
+     * told once what happened, and the dialog that resolves it opens.
+     */
+    private async vaultAccessStopped(e: Error, trigger: SyncTrigger): Promise<void> {
+        const isUserAction = trigger === "manual-sync" || trigger === "full-scan";
+        this.currentTrigger = trigger;
+        await this.log(`Sync stopped: ${e.message}`, "warn");
+        if (e.name === "VaultLockMissingError" && !this.settings.e2eeEnabled) {
+            // An add-on vault: this device treats it as one from now on (locked)
+            this.settings.e2eeEnabled = true;
+            await this.onSaveSettings();
+        }
+        const notice =
+            e.name === "VaultMadePlainError"
+                ? "noticeVaultMadePlain"
+                : e.name === "VaultKeyChangedError"
+                  ? "noticeVaultKeyChanged"
+                  : "noticeVaultLockMissing";
+        if (!isUserAction && this.vaultAccessNotified === notice) return;
+        this.vaultAccessNotified = notice;
+        await this.notify(notice);
+        try {
+            if (e.name === "VaultMadePlainError") await this.onVaultMadePlain();
+            else await this.onVaultAccessRequired();
+        } catch (err) {
+            await this.log(`Vault access prompt failed: ${String(err)}`, "warn");
+        }
+    }
+
+    /**
+     * The user chose to follow a vault that no longer uses the add-on (see
+     * VaultMadePlainError): this device stops using it as well. The key is
+     * forgotten, and so are the saved password and the copy of the vault-lock
+     * (a copy must never go into a vault without the add-on).
+     */
+    async followPlainVault(): Promise<void> {
+        this.settings.e2eeEnabled = false;
+        this.cryptoEngine?.lockVault?.();
+        this.encryptedAdapter = null;
+        await this.vaultLockService.clearCopy();
+        await this.secureStorage?.removeExtraSecret("e2ee-password").catch(() => {});
+        this.vaultAccessNotified = null;
+        await this.onSaveSettings();
+        await this.log("This device stopped using the add-on, as the cloud vault did.", "system");
+    }
+
+    /** The notice last shown for a stop of the sync by the vault's state (once per kind) */
+    private vaultAccessNotified: string | null = null;
+
     private async lockCheckCanWait(trigger: SyncTrigger): Promise<boolean> {
         if (!vaultLockClear.has(this) || !QUIET_TRIGGERS.has(trigger)) return false;
         try {
@@ -729,11 +793,14 @@ export class SyncManager {
         if (!proceed) return;
         try {
             const result = await _requestSmartSync(this as unknown as SyncContext, scanVault);
+            // The vault can be read again: a later stop of the same kind is told again
+            this.vaultAccessNotified = null;
             // Late versions it took are on the cloud now: the cleanup can finish
             if (this.migrationService.cleanupWaitsForSync) await this.migrationService.finishBackupCleanup();
             return result;
         } catch (e) {
             if (e instanceof VaultFolderSwapError) return this.waitForFolderSwap(trigger);
+            if (isVaultAccessStop(e)) return this.vaultAccessStopped(e as Error, trigger);
             if (!isVaultFolderRestart(e) || restarts >= 2) throw e;
             // Another device replaced the vault folder (a conversion): start over
             // from the checks above, which now read the new folder

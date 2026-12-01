@@ -79,6 +79,9 @@ export interface SyncFlags {
     vaultLockService?: {
         checkForLockFile(): Promise<boolean>;
         restoreLockFileIfMissing?(): Promise<"present" | "restored" | "lost">;
+        /** Whether a cloud file is the vault-lock this device last saw */
+        isLockFile?(fileId: string): boolean;
+        checkKey?(key: import("../services/vault-lock-service").VaultKeyHolder): Promise<import("../services/vault-lock-service").VaultKeyCheck>;
         getMigrationLock?(): Promise<{ deviceId: string; timestamp: number } | null>;
     };
     /** The file system treats NFC and NFD names as one file (macOS / iOS) */

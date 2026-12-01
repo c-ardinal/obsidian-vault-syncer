@@ -44,6 +44,17 @@ export interface PendingBackupCleanup {
     ids?: Record<string, string>;
     /** The converted vault's file of each path at the swap: cloud id and hash */
     converted?: Record<string, { id: string; hash: string }>;
+    /**
+     * The old folder is a vault of the add-on (the run stopped the add-on): its
+     * files and the trash's copies read only with the key this device held
+     */
+    oldUsesAddon?: boolean;
+    /**
+     * The old folder cannot be opened (a rebuild): it goes to the cloud's trash
+     * as it is, nothing is taken from it. The record still tells how far the
+     * swap got (see recoverInterruptedSwap).
+     */
+    unreadable?: boolean;
     /** Late versions the cleanup could not bring in (ConversionBase.skipped) */
     skipped?: Record<string, string>;
     /** The old folder is gone, the trash still holds copies made before the conversion (see convertTrash) */
@@ -58,7 +69,26 @@ export interface PendingBackupCleanup {
     taken?: Record<string, string>;
 }
 
+/**
+ * What a run makes of the vault. Every kind builds the new vault in a folder of
+ * its own and swaps it in (see finalizeMigration); they differ in what the new
+ * vault is and in what can be read from the old one.
+ * - convert: a vault without the add-on becomes one with it (the old folder is
+ *   read as it is)
+ * - decrypt: the add-on stops; the vault becomes one without it (the old folder
+ *   is read with the key this device holds)
+ * - rebuild-addon / rebuild-plain: the old vault cannot be opened any more (its
+ *   vault-lock is lost and no password, recovery code or copy opens it): the
+ *   vault is built anew from this device's files, with a new password or
+ *   without the add-on. Nothing of the old folder can be read; it goes to the
+ *   cloud's trash.
+ */
+export type ConversionKind = "convert" | "decrypt" | "rebuild-addon" | "rebuild-plain";
+
 export class MigrationService {
+    private kind: ConversionKind = "convert";
+    /** A run was started and not finished or given up (see begin) */
+    private running = false;
     private pendingLockBlob: string | null = null;
     /**
      * Cloud hash of every file as this device last synced it, taken before the
@@ -126,19 +156,69 @@ export class MigrationService {
         return this.ctx.cryptoEngine;
     }
 
-    /**
-     * Start the migration process.
-     * 1. Create migration.lock
-     * 2. Prepare temporary encrypted adapter.
-     */
+    /** Convert the vault for the add-on (the add-on's setup). `password`: hashed by the add-on. */
     async startMigration(password: string): Promise<CloudAdapter> {
+        return this.begin("convert", password);
+    }
+
+    /** Stop using the add-on: the vault becomes one without it. This device must be unlocked. */
+    async startDecryption(): Promise<CloudAdapter> {
+        return this.begin("decrypt", null);
+    }
+
+    /**
+     * Build the vault anew from this device's files, because nothing opens the
+     * old one any more: with the add-on and a new password, or without it.
+     */
+    async startRebuild(target: "addon" | "plain", password: string | null): Promise<CloudAdapter> {
+        if (target === "addon" && !password) throw new Error("A password is needed to rebuild the vault with the add-on.");
+        return this.begin(target === "addon" ? "rebuild-addon" : "rebuild-plain", password);
+    }
+
+    /** The kind of the run in progress (or of the last one) */
+    get conversionKind(): ConversionKind {
+        return this.kind;
+    }
+
+    private get targetUsesAddon(): boolean {
+        return this.kind === "convert" || this.kind === "rebuild-addon";
+    }
+
+    /**
+     * The old folder as its files read (plain content), or null when nothing of
+     * it can be read (a rebuild).
+     */
+    private oldReader(adapter: CloudAdapter = this.baseAdapter): CloudAdapter | null {
+        if (this.kind === "convert") return adapter;
+        if (this.kind === "decrypt") return new EncryptedAdapter(adapter, this.engine, 0);
+        return null;
+    }
+
+    /**
+     * Start a run.
+     * 1. Create migration.lock
+     * 2. Prepare the adapter of the temporary folder (what it writes is stored
+     *    the way the new vault stores its files).
+     */
+    /** The vault had a vault-lock when this run began (stop, or a rebuild over a damaged lock) */
+    private lockAtStart = false;
+
+    private async begin(kind: ConversionKind, password: string | null): Promise<CloudAdapter> {
         if (this.ctx.syncState !== "IDLE") {
             throw new Error(
                 `Cannot start migration: Sync engine is in ${this.ctx.syncState} state.`,
             );
         }
-        if (await this.lockService.checkForLockFile()) {
+        const hasLock = await this.lockService.checkForLockFile();
+        this.lockAtStart = hasLock;
+        if (kind === "convert" && hasLock) {
             throw new Error("Vault is already encrypted (vault-lock.vault exists).");
+        }
+        if (kind === "decrypt" && (!hasLock || !this.ctx.cryptoEngine?.isUnlocked())) {
+            throw new Error("The add-on can only be stopped on a device that is unlocked.");
+        }
+        if ((kind === "convert" || kind === "rebuild-addon") && !password) {
+            throw new Error("A password is needed.");
         }
 
         const existingLock = await this.lockService.getMigrationLock();
@@ -166,10 +246,15 @@ export class MigrationService {
             await this.removeOwnLocks();
             throw new Error(`Another device (${rival}) is migrating this vault.`);
         }
+        this.kind = kind;
+        this.running = true;
         this.startRootId = await this.lockService.getFolderId(this.baseAdapter.vaultName);
         this.conv = {};
         this.carried = {};
         this.uploaded = {};
+        this.scan = {};
+        this.scanBase = {};
+        this.scanIds = {};
         this.syncedHashes = new Map(Object.entries(this.ctx.index).map(([p, e]) => [p, e.hash]));
         this.dirtyAtStart = new Set(this.ctx.dirtyPaths?.keys() ?? []);
         this.syncedPlainHashes = new Map(
@@ -180,7 +265,7 @@ export class MigrationService {
         this.isMigrating = true;
 
         // initializeNewVault generates the master key
-        this.pendingLockBlob = await this.engine.initializeNewVault(password);
+        this.pendingLockBlob = this.targetUsesAddon ? await this.engine.initializeNewVault(password as string) : null;
 
         const tempAdapter = this.baseAdapter.cloneWithNewVaultName(this.tempName);
 
@@ -189,7 +274,7 @@ export class MigrationService {
             await tempAdapter.initialize();
         }
 
-        return new EncryptedAdapter(tempAdapter, this.engine, 0);
+        return this.targetUsesAddon ? new EncryptedAdapter(tempAdapter, this.engine, 0) : tempAdapter;
     }
 
     /**
@@ -248,6 +333,7 @@ export class MigrationService {
         await this.removeOwnLocks();
         this.conv = {};
         this.ctx.syncState = "IDLE";
+        this.running = false;
         this.pendingLockBlob = null;
         this.isMigrating = false;
         this.currentProgress = null;
@@ -407,10 +493,14 @@ export class MigrationService {
      * and a deletion gives way to the edit made here.
      */
     private async catchUpOtherDevices(tempEncryptedAdapter: CloudAdapter): Promise<void> {
-        const remoteFiles = await this.baseAdapter.listFiles();
         this.scan = {};
         this.scanBase = {};
         this.scanIds = {};
+        const old = this.oldReader();
+        // A rebuild: nothing of the old folder can be read. Each other device
+        // sends what it holds and the new vault lacks once it has followed.
+        if (!old) return;
+        const remoteFiles = await old.listFiles();
         const seen = new Set<string>();
         for (const f of remoteFiles) {
             if (f.kind !== "file" || f.path === MIGRATION_LOCK_FILENAME) continue;
@@ -421,7 +511,7 @@ export class MigrationService {
                 seen.add(f.path);
                 this.scan[f.path] = f.hash ?? "";
                 this.scanIds[f.path] = f.id;
-                const content = await this.baseAdapter.downloadFile(f.id);
+                const content = await old.downloadFile(f.id);
                 this.carried[f.path] = await this.carryOver(tempEncryptedAdapter, f.path, content, f.mtime);
                 this.scanBase[f.path] = this.carried[f.path].plainHash as string;
                 this.recordUpload(f.path, this.scanBase[f.path], this.carried[f.path].hash);
@@ -437,7 +527,7 @@ export class MigrationService {
                 continue;
             }
 
-            const content = await this.baseAdapter.downloadFile(f.id);
+            const content = await old.downloadFile(f.id);
             const remotePlain = await hashContent(content);
             this.scanBase[f.path] = remotePlain;
             const converted = this.conv[f.path];
@@ -602,14 +692,31 @@ export class MigrationService {
         try {
             const appRootId = await this.baseAdapter.getAppRootId();
             const folderId = await this.lockService.getFolderId(rec.backupName, appRootId);
+            if (rec.unreadable) {
+                // A rebuild whose app stopped after the swap: nothing in it can be read
+                if (folderId === rec.backupId) await this.discardUnreadable(folderId, rec.backupName);
+                await this.savePendingCleanup(null);
+                return;
+            }
             if (folderId !== rec.backupId) {
                 // Deleted already (the trash is what may be left to do), or removed
                 // or replaced by hand: nothing left to bring in
                 await this.afterOldFolderGone();
                 return;
             }
-            const backup = this.baseAdapter.cloneWithNewVaultName(rec.backupName);
-            if (backup.initialize) await backup.initialize();
+            const stored = this.baseAdapter.cloneWithNewVaultName(rec.backupName);
+            if (stored.initialize) await stored.initialize();
+            const backup = this.readerOfOld(stored, rec);
+            if (!backup) {
+                // The add-on was stopped and the key is gone since (the app restarted):
+                // the late versions cannot be read. Their devices keep them as copies
+                // when they follow (the conversion is not marked as cleaned).
+                await this.ctx.log("[Migration] The old folder cannot be read any more (the key is gone): deleted without taking late versions.", "warn");
+                await remoteDeletionOf(this.ctx).remove(this.baseAdapter, { id: rec.backupId, path: rec.backupName, kind: "folder" }, "maintenance");
+                await this.afterOldFolderGone();
+                await this.ctx.notify("noticeBackupDeleted");
+                return;
+            }
             const files = await backup.listFiles();
             const scannedAt = new Map(Object.entries(rec.ids ?? {}).map(([p, id]) => [id, p]));
             const movedTo = new Map(files.filter((f) => f.kind === "file").map((f) => [f.id, f.path]));
@@ -733,6 +840,13 @@ export class MigrationService {
         }
     }
 
+    /** The kept old folder as its files read, or null when that needs a key no longer held */
+    private readerOfOld(stored: CloudAdapter, rec: PendingBackupCleanup): CloudAdapter | null {
+        if (!rec.oldUsesAddon) return stored;
+        const engine = this.ctx.cryptoEngine;
+        return engine?.isUnlocked() ? new EncryptedAdapter(stored, engine, 0) : null;
+    }
+
     /**
      * A file this device leaves out, pushed into the old folder late: taken over
      * from cloud to cloud. It replaces what the conversion made of it when the
@@ -829,10 +943,11 @@ export class MigrationService {
      * Implements atomic folder swap with recovery capabilities.
      */
     async finalizeMigration(tempEncryptedAdapter: CloudAdapter): Promise<void> {
-        if (!this.pendingLockBlob) {
+        if (!this.running) {
             throw new Error("Missing lock data. Start migration correctly first.");
         }
         const lockBlob = this.pendingLockBlob;
+        const rebuild = this.kind === "rebuild-addon" || this.kind === "rebuild-plain";
 
         const vaultName = this.baseAdapter.vaultName;
         const tempName = this.tempName;
@@ -856,7 +971,7 @@ export class MigrationService {
         // 3. Upload vault-lock.vault AND remote-index.json to the TEMP folder BEFORE swapping
         // This ensures the new vault is valid as soon as it takes the primary name.
         const tempBaseAdapter = tempEncryptedAdapter.getBaseAdapter?.() ?? tempEncryptedAdapter;
-        await this.lockService.uploadLockFileToAdapter(tempBaseAdapter, lockBlob);
+        const promotedLockId = lockBlob ? await this.lockService.uploadLockFileToAdapter(tempBaseAdapter, lockBlob) : null;
 
         // Also save the current index state (as encrypted) to the temp folder
         const indexContent = new TextEncoder().encode(
@@ -865,19 +980,24 @@ export class MigrationService {
         await tempEncryptedAdapter.uploadFile(this.ctx.pluginDataPath, indexContent, Date.now());
         // What the converted vault holds at the swap: a device that follows later
         // tells by it a note deleted here afterwards from one that never arrived
-        const soleDevice = await this.isSoleDevice();
+        const soleDevice = rebuild || (await this.isSoleDevice());
+        const convBase = conversionBaseOf(
+            { ...this.carried, ...this.conv },
+            this.scan,
+            this.scanIds,
+            this.scanBase,
+            soleDevice,
+            this.uploaded,
+        );
+        if (rebuild) {
+            // Nothing of the old folder was read: no record of it to compare with
+            delete convBase.scan;
+            delete convBase.ids;
+            delete convBase.scanPlain;
+        }
         await tempEncryptedAdapter.uploadFile(
             `${this.ctx.pluginDir}/${REMOTE_FILES.conversionBase}`,
-            new TextEncoder().encode(JSON.stringify(
-                    conversionBaseOf(
-                        { ...this.carried, ...this.conv },
-                        this.scan,
-                        this.scanIds,
-                        this.scanBase,
-                        soleDevice,
-                        this.uploaded,
-                    ),
-                ),).buffer,
+            new TextEncoder().encode(JSON.stringify(convBase)).buffer,
             Date.now(),
         );
 
@@ -888,7 +1008,13 @@ export class MigrationService {
 
         // On disk before the swap: an app that dies right after it still knows of
         // the old folder at its next start
-        if (originalId) {
+        if (originalId && rebuild) {
+            try {
+                await this.savePendingCleanup({ backupName, backupId: originalId, scan: {}, base: {}, unreadable: true });
+            } catch (e) {
+                await this.ctx.log(`[Migration] Could not record the old folder before the swap: ${String(e)}`, "warn");
+            }
+        } else if (originalId) {
             try {
                 await this.savePendingCleanup({
                     backupName,
@@ -896,6 +1022,7 @@ export class MigrationService {
                     scan: this.scan,
                     base: this.scanBase,
                     ids: this.scanIds,
+                    ...(this.kind === "decrypt" ? { oldUsesAddon: true } : {}),
                     converted: Object.fromEntries(
                         Object.entries({ ...this.carried, ...this.conv })
                             .filter(([, e]) => e.fileId && e.hash)
@@ -924,6 +1051,7 @@ export class MigrationService {
 
             // Critical step — failure triggers recovery below
             await this.lockService.renameFolder(tempId, vaultName);
+            this.lockService.folderPromoted(promotedLockId);
             await this.ctx.log(`[Migration] Renamed temp to ${vaultName}`, "info");
         } catch (error) {
             await this.ctx.log(
@@ -956,7 +1084,13 @@ export class MigrationService {
         // arrives after the deletion fails, and its device sends it again once it
         // has followed; one that lands right before it stays on its device as a
         // copy (see rebaseOntoVaultFolder).
-        if (originalId) {
+        if (originalId && rebuild) {
+            // Nothing in it can be opened: to the cloud's trash (the cloud deletes it
+            // after a while; a recovery code found later still opens it there), with
+            // the copies the plugin's trash kept of its files
+            await this.discardUnreadable(originalId, backupName);
+            await this.savePendingCleanup(null).catch(() => {});
+        } else if (originalId) {
             let deleted = false;
             if (soleDevice || (await this.oldFolderUnchanged(backupName))) {
                 try {
@@ -994,8 +1128,14 @@ export class MigrationService {
         await saveLocalIndex(this.ctx);
         await saveIndex(this.ctx);
 
+        // What the vault is now decides how this device reads it
+        this.ctx.settings.e2eeEnabled = this.targetUsesAddon;
+        if (!this.targetUsesAddon) await this.lockService.clearCopy();
+        await this.ctx.onSaveSettings?.();
+
         // (the lock itself stays in the old folder, which is the backup now)
         this.ownLockIds = [];
+        this.running = false;
         this.swapChecked = true;
         this.ctx.startPageToken = null; // Force fresh token acquisition
         this.pendingLockBlob = null;
@@ -1004,6 +1144,34 @@ export class MigrationService {
         this.currentProgress = null;
         // Otherwise the folder left on the cloud looks like a failed deletion
         if (backupKept) await this.ctx.notify("noticeBackupKept");
+    }
+
+    /**
+     * A rebuild: the old folder and the copies the plugin's trash holds of its
+     * files cannot be opened. Both go to the cloud's own trash (deleted when it
+     * has none). A failure leaves them where they are: nothing reads them.
+     */
+    private async discardUnreadable(folderId: string, name: string): Promise<void> {
+        const drop = async (id: string, what: string) => {
+            try {
+                if (this.baseAdapter.trashItem) await this.baseAdapter.trashItem(id);
+                else await remoteDeletionOf(this.ctx).remove(this.baseAdapter, { id, path: what, kind: "folder" }, "maintenance");
+                await this.ctx.log(`[Migration] Moved ${what} to the cloud's trash.`, "info");
+            } catch (e) {
+                await this.ctx.log(`[Migration] ${what} could not be moved to the cloud's trash: ${String(e)}`, "warn");
+            }
+        };
+        await drop(folderId, name);
+        const trash = trashAdapterOf(this.baseAdapter);
+        if (!trash) return;
+        try {
+            const appRootId = await this.baseAdapter.getAppRootId();
+            const trashId = await this.lockService.getFolderId(trash.vaultName, appRootId);
+            if (trashId) await drop(trashId, trash.vaultName);
+        } catch (e) {
+            await this.ctx.log(`[Migration] The trash folder could not be looked up: ${String(e)}`, "warn");
+        }
+        trash.reset?.();
     }
 
     /**
@@ -1040,25 +1208,53 @@ export class MigrationService {
             await this.ctx.log(`[Migration] The trash could not be listed: ${String(e)}`, "warn");
             return false;
         }
-        const converted = new EncryptedAdapter(trash, this.engine, 0);
+        const rec = await this.loadPendingCleanup();
+        // Into the add-on's form (a conversion), or out of it (the add-on stopped)
+        const toAddon = !rec?.oldUsesAddon;
+        const engine = this.ctx.cryptoEngine;
+        if (!engine?.isUnlocked()) {
+            if (files.length === 0) return true;
+            if (toAddon) return false; // (cannot happen: a conversion keeps the key)
+            // The add-on was stopped and the key is gone since: the copies cannot be
+            // read, and a restore must never put them into the vault as notes
+            const appRootId = await this.baseAdapter.getAppRootId();
+            const trashId = await this.lockService.getFolderId(trash.vaultName, appRootId);
+            if (trashId) {
+                if (this.baseAdapter.trashItem) await this.baseAdapter.trashItem(trashId);
+                else await remoteDeletionOf(this.ctx).remove(this.baseAdapter, { id: trashId, path: trash.vaultName, kind: "folder" }, "maintenance");
+                trash.reset();
+                await this.ctx.log("[Migration] The trash's copies from before the add-on was stopped cannot be read any more: moved to the cloud's trash.", "warn");
+            }
+            return true;
+        }
+        const sealed = new EncryptedAdapter(trash, engine, 0);
+        const read = toAddon ? trash : sealed;
+        const write = toAddon ? sealed : trash;
+        /** The copy is in the vault's form already (a retry after a failure) */
+        const inTargetForm = async (id: string): Promise<boolean> => {
+            try {
+                await sealed.downloadFile(id);
+                return toAddon;
+            } catch (e) {
+                if (!(e instanceof DecryptionError)) throw e;
+                return !toAddon;
+            }
+        };
         let ok = true;
         let count = 0;
         // (A retry after a failed deletion finds the converted copy made before:
         // the old file is only deleted, not converted once more)
-        const done = { ...((await this.loadPendingCleanup())?.trashDone ?? {}) };
+        const done = { ...(rec?.trashDone ?? {}) };
         const present = new Set(files.map((f) => f.id));
+        const made = new Set(Object.values(done));
         for (const f of files) {
+            if (made.has(f.id)) continue; // a copy this run made
             try {
                 if (!done[f.id] || !present.has(done[f.id])) {
-                    try {
-                        await converted.downloadFile(f.id);
-                        continue;
-                    } catch (e) {
-                        if (!(e instanceof DecryptionError)) throw e;
-                    }
-                    const content = await trash.downloadFile(f.id);
-                    const made = await converted.uploadFile(f.path, content, f.mtime, undefined, { createOnly: true });
-                    done[f.id] = made.id;
+                    if (await inTargetForm(f.id)) continue;
+                    const content = await read.downloadFile(f.id);
+                    const copy = await write.uploadFile(f.path, content, f.mtime, undefined, { createOnly: true });
+                    done[f.id] = copy.id;
                     await this.noteTrashDone(done);
                 }
                 // (Restored from the trash meanwhile: the file is no longer the
@@ -1141,7 +1337,10 @@ export class MigrationService {
     private async assertStillTheConverter(originalId: string | null): Promise<void> {
         let reason: string | null = null;
         if (originalId !== this.startRootId) reason = "the vault folder was replaced";
-        else if (await this.lockService.checkForLockFile()) reason = "the vault was converted on another device";
+        // A vault-lock that was not there at the start: another device converted it
+        else if (!this.lockAtStart && (await this.lockService.checkForLockFile())) {
+            reason = "the vault was converted on another device";
+        }
         else {
             const rival = await this.rivalConverter();
             if (rival) reason = `another device (${rival}) is migrating this vault`;

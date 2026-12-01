@@ -30,6 +30,23 @@ export interface MigrationProgress {
     fileName: string;
 }
 
+/** See VaultLockService.inspectVault */
+export interface VaultInspection {
+    lock: "present" | "missing";
+    data: "none" | "plain" | "encrypted";
+    copy: boolean;
+}
+
+/** Decrypts with the key it holds */
+export interface VaultKeyHolder {
+    isChunkedFormat(data: ArrayBuffer): boolean;
+    decryptChunked(data: ArrayBuffer): Promise<ArrayBuffer>;
+    decryptFromBlob(blob: ArrayBuffer): Promise<ArrayBuffer>;
+}
+
+/** See VaultLockService.checkKey */
+export type VaultKeyCheck = "match" | "mismatch" | "no-data" | "plain";
+
 export interface E2EEPluginContext {
     /** Obsidian App (for Modal constructor) */
     app: App;
@@ -58,7 +75,18 @@ export interface E2EEPluginContext {
     vaultLockService: {
         downloadLockFile(): Promise<string>;
         uploadLockFile(blob: string): Promise<void>;
+        /** What the cloud vault holds: its lock, its data, this device's copy of the lock */
+        inspectVault(): Promise<VaultInspection>;
+        /** Whether a key (the engine, or a second instance) opens the vault's files */
+        checkKey(key: VaultKeyHolder): Promise<VaultKeyCheck>;
+        /** This device's copy of the vault-lock, if it keeps one */
+        loadCopy(): Promise<string | null>;
     };
+    /**
+     * The cloud vault no longer uses the add-on: this device stops using it too
+     * (forgets the key, the saved password and its copy of the lock).
+     */
+    followPlainVault(): Promise<void>;
     secureStorage: {
         setExtraSecret(key: string, value: string): Promise<void>;
         removeExtraSecret(key: string): Promise<void>;
@@ -67,6 +95,10 @@ export interface E2EEPluginContext {
         isMigrating: boolean;
         currentProgress: MigrationProgress | null;
         startMigration(hashedPassword: string): Promise<unknown>;
+        /** Stop using the add-on: the vault becomes one without it (run, then finalize) */
+        startDecryption(): Promise<unknown>;
+        /** Build the vault anew from this device's files (run, then finalize) */
+        startRebuild(target: "addon" | "plain", hashedPassword: string | null): Promise<unknown>;
         runMigration(
             adapter: unknown,
             onProgress: (p: MigrationProgress) => void,
@@ -94,6 +126,17 @@ export interface ICryptoEngine {
     needsLockMigration?(): boolean;
     updatePassword?(password: string): Promise<string>;
     isUnlocked(): boolean;
+    /** Forget the key: the vault is locked again (the vault was built anew with another key). */
+    lockVault?(): void;
+    /**
+     * Whether the bytes are a vault-lock of a format this engine knows (says
+     * nothing about the password). False: the lock is damaged.
+     */
+    isLockFormatValid?(blob: string): boolean;
+    /** A second engine with the key this lock opens with the password (throws when it does not). */
+    probeLock?(blob: string, password: string): Promise<ICryptoEngine>;
+    /** A second engine with the key of a recovery code (throws on a malformed code). */
+    probeRecoveryCode?(recoveryCode: string): Promise<ICryptoEngine>;
 
     encrypt(data: ArrayBuffer): Promise<{ ciphertext: ArrayBuffer; iv: Uint8Array }>;
     decrypt(ciphertext: ArrayBuffer, iv: Uint8Array): Promise<ArrayBuffer>;

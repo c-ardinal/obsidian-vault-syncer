@@ -31,6 +31,7 @@ import {
     removeInstalledEngine,
 } from "./encryption/engine-loader";
 import { AddonInstallModal, type AddonInstallOutcome } from "./ui/addon-install-modal";
+import { VaultMadePlainModal } from "./ui/vault-made-plain-modal";
 import type { AddonPackage } from "./addons/addon-package";
 import { AddonUiRegistry, type AddonUiHost } from "./addons/addon-ui";
 import { APPROVED_ADDONS } from "./addons/approved-addons";
@@ -284,6 +285,10 @@ export default class VaultSyncer extends Plugin {
             vaultLockService: this.syncManager.vaultLockService,
             secureStorage: this.syncManager.secureStorage,
             migrationService: this.syncManager.migrationService,
+            followPlainVault: async () => {
+                await this.syncManager.followPlainVault();
+                this.refreshAuthViews();
+            },
             notify: (key: string) => this.syncManager.notify(key),
             log: (msg: string, level: "system" | "error" | "warn" | "notice" | "info" | "debug") =>
                 this.syncManager.log(msg, level),
@@ -332,28 +337,25 @@ export default class VaultSyncer extends Plugin {
                 const savedPassword =
                     await this.secureStorage.getExtraSecret("e2ee-password");
                 if (savedPassword) {
+                    let blob: string | null = null;
                     try {
-                        const blob =
-                            await this.syncManager.vaultLockService.downloadLockFile();
-                        await this.syncManager.cryptoEngine?.unlockVault(
-                            blob,
-                            savedPassword,
-                        );
-                        autoUnlocked = true;
-                        await this.upgradeVaultLockIfNeeded(savedPassword);
-                        await this.syncManager.log(
-                            "Vault auto-unlocked using saved password.",
-                            "info",
-                        );
-                    } catch {
-                        await this.syncManager.log(
-                            "Auto-unlock failed. Manual entry required.",
-                            "warn",
-                        );
-                        // Clear invalid saved password
-                        await this.secureStorage.removeExtraSecret(
-                            "e2ee-password",
-                        );
+                        blob = await this.syncManager.vaultLockService.downloadLockFile();
+                    } catch (e) {
+                        // Offline, or the vault-lock is missing: the password was not
+                        // checked and stays saved. The dialog explains what to do.
+                        await this.syncManager.log(`Auto-unlock skipped: the vault-lock could not be read (${String(e)}).`, "warn");
+                    }
+                    if (blob !== null) {
+                        try {
+                            await this.syncManager.cryptoEngine?.unlockVault(blob, savedPassword);
+                            autoUnlocked = true;
+                            await this.upgradeVaultLockIfNeeded(savedPassword);
+                            await this.syncManager.log("Vault auto-unlocked using saved password.", "info");
+                        } catch {
+                            await this.syncManager.log("Auto-unlock failed. Manual entry required.", "warn");
+                            // The saved password does not open the lock (changed on another device)
+                            await this.secureStorage.removeExtraSecret("e2ee-password");
+                        }
                     }
                 }
             }
@@ -368,6 +370,31 @@ export default class VaultSyncer extends Plugin {
                 );
             }
         }
+    }
+
+    /** The dialog that is open now (see askAboutPlainVault) */
+    private plainVaultModal: VaultMadePlainModal | null = null;
+
+    /**
+     * The cloud vault no longer uses the add-on (changed on another device):
+     * the user chooses whether this device follows, or sets the add-on up for
+     * the vault again.
+     */
+    private async askAboutPlainVault(): Promise<void> {
+        if (this.plainVaultModal) return;
+        const engine = this.syncManager.cryptoEngine;
+        const modal = new VaultMadePlainModal(this.app, !!engine);
+        this.plainVaultModal = modal;
+        const choice = await modal.ask();
+        this.plainVaultModal = null;
+        if (choice === "later") return;
+        await this.syncManager.followPlainVault();
+        this.refreshAuthViews();
+        if (choice === "reapply" && engine) {
+            engine.showSetupModal(this.buildE2EEContext());
+            return;
+        }
+        void this.requestManualSync();
     }
 
     /**
@@ -482,6 +509,7 @@ export default class VaultSyncer extends Plugin {
         };
         this.syncManager.onSaveSettings = () => this.saveSettings();
         this.syncManager.onVaultAccessRequired = () => this.prepareVaultAccess();
+        this.syncManager.onVaultMadePlain = () => this.askAboutPlainVault();
 
         // Establish identity (needed for logging), then parallelize remaining I/O
         await this.syncManager.loadLocalIndex();

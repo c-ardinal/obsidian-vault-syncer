@@ -1,3 +1,4 @@
+import { VaultLockMissingError } from "./vault-folder";
 import { rememberOwnDeletion } from "./vault-folder";
 import { contentFingerprint } from "./content-fingerprint";
 import type { SyncContext } from "./context";
@@ -12,6 +13,19 @@ import { leftOutUnderAppliedScope, noteSkippedOutOfScope } from "./sync-scope";
 
 
 /** What this module reads from the sync context */
+/**
+ * A shared index stored as it is starts with "{" (a JSON document); one that
+ * does but cannot be read was cut or damaged, it is no encrypted one.
+ */
+function looksLikeDamagedPlainIndex(bytes: ArrayBuffer): boolean {
+    const head = new Uint8Array(bytes.slice(0, 64));
+    for (const b of head) {
+        if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d || b === 0xef || b === 0xbb || b === 0xbf) continue;
+        return b === 0x7b;
+    }
+    return false;
+}
+
 export type SyncHelpersCtx = Pick<
     SyncContext,
     | "adapter"
@@ -118,7 +132,16 @@ async function parseRemoteIndexBytes(
     content: ArrayBuffer,
 ): Promise<{ index: LocalFileIndex; startPageToken: string | null }> {
     const decompressed = await tryDecompress(content);
-    const parsed = parseIndex(new TextDecoder().decode(decompressed), providerNameOf(ctx.adapter));
+    let parsed: ReturnType<typeof parseIndex>;
+    try {
+        parsed = parseIndex(new TextDecoder().decode(decompressed), providerNameOf(ctx.adapter));
+    } catch (e) {
+        // Read as it is by a device without the add-on: an add-on vault whose
+        // vault-lock went missing (the check before the sync found none). Its
+        // files must not be taken for notes; the user recovers the vault.
+        if (!ctx.e2eeEnabled && !looksLikeDamagedPlainIndex(decompressed)) throw new VaultLockMissingError();
+        throw e;
+    }
     await noteIndexFormat(ctx, parsed, "remote");
     learnDeletionMarks(ctx, parsed.deleted);
     learnIncludes(ctx, parsed.index, parsed.merges);

@@ -605,6 +605,14 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
         });
     }
 
+    async trashItem(fileId: string): Promise<void> {
+        await this.http.fetchWithAuth(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ trashed: true }),
+        });
+    }
+
     async moveFile(
         fileId: string,
         newName: string,

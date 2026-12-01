@@ -147,11 +147,69 @@ export class VaultConvertedError extends Error {
 }
 
 /**
- * True for the two ways a sync ends on purpose because the vault folder was
+ * The new vault folder is a vault without the add-on, and this device uses it:
+ * nothing is uploaded until the user decides (stop using the add-on here too,
+ * or apply it to the vault again).
+ */
+export class VaultMadePlainError extends Error {
+    constructor() {
+        super("The cloud vault no longer uses the add-on (changed on another device). Sync waits for the user's choice on this device.");
+        this.name = "VaultMadePlainError";
+    }
+}
+
+/** The new vault folder was built with another key: this device locked itself */
+export class VaultKeyChangedError extends Error {
+    constructor() {
+        super("The cloud vault was built anew with another password on another device. Sync waits until it is unlocked here.");
+        this.name = "VaultKeyChangedError";
+    }
+}
+
+/**
+ * A device without the add-on found a vault whose files it cannot read and no
+ * vault-lock: an add-on vault that lost its lock. Its files are never taken
+ * for notes.
+ */
+export class VaultLockMissingError extends Error {
+    constructor() {
+        super("The cloud vault uses the add-on, but its vault-lock is missing. Sync waits until the vault is recovered.");
+        this.name = "VaultLockMissingError";
+    }
+}
+
+/**
+ * True for the ways a sync stops because this device cannot use the vault as
+ * it is now: not a failure of the sync, the user is asked (see SyncManager).
+ */
+export function isVaultAccessStop(e: unknown): boolean {
+    return (
+        e instanceof Error &&
+        (e.name === "VaultMadePlainError" || e.name === "VaultKeyChangedError" || e.name === "VaultLockMissingError")
+    );
+}
+
+/**
+ * The vault folder, looked up again by name in the middle of a sync, is another
+ * one than the folder the sync started with (and checked): the sync starts over,
+ * so that the new folder is checked before anything goes into it.
+ */
+export class VaultFolderChangedError extends Error {
+    constructor() {
+        super("The cloud vault folder is another one than at the start of this sync. The sync starts over with it.");
+        this.name = "VaultFolderChangedError";
+    }
+}
+
+/**
+ * True for the ways a sync ends on purpose because the vault folder was
  * replaced: nothing failed, the sync has to start over with the new folder.
  */
 export function isVaultFolderRestart(e: unknown): boolean {
-    return e instanceof Error && (e.name === "VaultFolderReplacedError" || e.name === "VaultConvertedError");
+    return (
+        e instanceof Error &&
+        (e.name === "VaultFolderReplacedError" || e.name === "VaultFolderChangedError" || e.name === "VaultConvertedError")
+    );
 }
 
 /**
@@ -292,7 +350,14 @@ export async function followVaultFolder(
     const known = knownRoot.get(ctx);
     if (known === current) return false;
     const hasEntries = Object.keys(ctx.localIndex).length > 0 || Object.keys(ctx.index).length > 0;
-    if (!known || !hasEntries) {
+    if (!known) {
+        knownRoot.set(ctx, current);
+        return false;
+    }
+    if (!hasEntries) {
+        // Nothing to rebase, but the new folder must still be one this device can
+        // read (made plain, or built with a new key elsewhere): checked first
+        await canRead();
         knownRoot.set(ctx, current);
         return false;
     }
