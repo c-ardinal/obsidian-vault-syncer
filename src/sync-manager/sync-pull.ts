@@ -48,6 +48,7 @@ import { formatSize } from "../utils/format";
 import { basename, dirname } from "../utils/path";
 import { announceIncoming, findPathCollision, freeCollisionPath, moveIndexEntry, pathKey } from "./path-collision";
 import { resentCandidate } from "./vault-folder";
+import { restoreRemovedLock } from "./vault-lock-guard";
 import { INTEGRITY_MIN_INDEX_SIZE_BYTES, INTEGRITY_MIN_LOCAL_FILE_COUNT } from "./constants";
 import {
     computeLocalHash,
@@ -1186,6 +1187,7 @@ export async function pullViaChangesAPI(
         }
     };
 
+    let lockRemoved = false;
     for (let page = 0; page < CHANGES_MAX_PAGES_PER_SYNC && currentPageToken; page++) {
         const changes =
             page === 0 && firstPage && currentPageToken === ctx.startPageToken
@@ -1249,7 +1251,12 @@ export async function pullViaChangesAPI(
             retryCandidates.delete(c.fileId);
             seenFileIds.add(c.fileId);
             if (c.file?.path === ctx.pluginDataPath) remoteIndexChanged = true;
+            if (c.removed && ctx.vaultLockService?.isLockFile?.(c.fileId)) lockRemoved = true;
             noteRecordChange(ctx, c);
+        }
+        if (lockRemoved) {
+            lockRemoved = false;
+            await restoreRemovedLock(ctx);
         }
 
         // Announced before the page is planned: planning renames notes apart too, and

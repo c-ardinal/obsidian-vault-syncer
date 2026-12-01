@@ -29,6 +29,18 @@ export type SyncTrigger =
 
 type VisibilityMap = Partial<Record<SyncTrigger, boolean>>;
 
+/** Every trigger of a sync cycle */
+const SYNC_TRIGGERS_ALL: VisibilityMap = {
+    "manual-sync": true,
+    "full-scan": true,
+    "initial-sync": true,
+    "startup-sync": true,
+    "timer-sync": true,
+    "save-sync": true,
+    "modify-sync": true,
+    "layout-sync": true,
+};
+
 // --------------------------------------------------------------------------
 // Verbose (すべて表示)
 // --------------------------------------------------------------------------
@@ -236,6 +248,11 @@ const VERBOSE: Record<string, VisibilityMap> = {
         "modify-sync": true,
         "layout-sync": true,
     },
+    // The sync stopped because of the vault's state on the cloud: the user decides
+    noticeVaultMadePlain: { ...SYNC_TRIGGERS_ALL },
+    noticeVaultKeyChanged: { ...SYNC_TRIGGERS_ALL },
+    noticeVaultLockMissing: { ...SYNC_TRIGGERS_ALL },
+    noticeAddonStopped: { migration: true, "manual-sync": true },
     noticeE2EEAutoEnabled: {
         "startup-sync": true,
     },
@@ -248,6 +265,8 @@ const VERBOSE: Record<string, VisibilityMap> = {
     e2eeInterruptedDone: { "manual-sync": true },
     noticeE2EEPasswordChanged: { "e2ee-modal": true },
     noticeE2EERecoveryComplete: { "e2ee-modal": true },
+    noticeE2EELockRestored: { "e2ee-modal": true },
+    noticeE2EERebuilt: { migration: true },
     noticeE2EEDecryptFailed: {
         "initial-sync": true,
         "startup-sync": true,
@@ -317,6 +336,9 @@ const ALWAYS_SHOW = new Set([
     "noticeAddonUpdateRequired",
     "noticeEngineVerifyFailed",
     "noticeVaultLocked",
+    "noticeVaultMadePlain",
+    "noticeVaultKeyChanged",
+    "noticeVaultLockMissing",
     "noticeE2EEAutoEnabled",
     // A full account stops every upload
     "noticeStorageAlmostFull",

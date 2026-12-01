@@ -159,6 +159,12 @@ export interface CloudAdapter {
      */
     deleteFile(fileId: string): Promise<void>;
     /**
+     * Move a file or folder to the cloud's own trash (the cloud deletes it
+     * there after a while; the user can still take it back meanwhile).
+     * Absent when the cloud has no trash.
+     */
+    trashItem?(fileId: string): Promise<void>;
+    /**
      * Move/rename a file on the cloud storage without re-uploading content.
      * This preserves the file's revision history by keeping the same fileId.
      *

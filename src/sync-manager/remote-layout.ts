@@ -105,6 +105,20 @@ export function serializeIndex(
     return JSON.stringify(doc);
 }
 
+/**
+ * True for a shared index stored as it is (a vault without the add-on): it
+ * reads as an index document. The add-on stores it encrypted, and so does a
+ * vault whose vault-lock went missing: such bytes never read as one.
+ */
+export function isPlainIndex(bytes: ArrayBuffer): boolean {
+    try {
+        const doc = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as unknown;
+        return !!doc && typeof doc === "object" && !Array.isArray(doc);
+    } catch {
+        return false;
+    }
+}
+
 export function parseIndex(text: string, provider: string): ParsedIndex {
     const doc = JSON.parse(text) as IndexDocument;
     const formatVersion = typeof doc.formatVersion === "number" ? doc.formatVersion : 0;

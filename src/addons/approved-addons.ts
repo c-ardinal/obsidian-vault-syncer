@@ -47,16 +47,18 @@ export const APPROVED_ADDONS: ApprovedAddon[] = [
         downloadUrl: "https://github.com/c-ardinal/obsidian-vault-syncer-e2ee-engine/releases/latest",
         source: {
             repo: "c-ardinal/obsidian-vault-syncer-e2ee-engine",
-            // 0.19.4
-            commit: "d26bb99e5d407ea96852edbd201bbc5b1e727201",
+            // 0.19.5
+            commit: "82beed97d0986c097895bea3b63b12310888ad88",
         },
         files: {
-            "addon.json": "9ab2029120eefe4d58e5e6e1c5d3973ee12e741bdd5a4d62fcebb5a609db35a6",
-            "e2ee-engine.js": "17569fddf00f885d050e63f07839cb3d01b1e9e6a4197fbfc2bd88983e049ece",
-            "TERMS.md": "12b4525dd2a3dcde2758470c53f74cd8d65ff71c74ffd8a2351ee039191ecf14",
-            "TERMS_ja.md": "ba7a50d0d9e4ee0c0a3696683c33dc8a4f316a39ba51909a87f20e1528114f36",
+            "addon.json": "228ed4599a58a1dda7254096ba70c10804d3446d66509517aa1a913fd52db872",
+            "e2ee-engine.js": "7c343c5a63c3bf495fc18ebaed07a919403fa04b6c3ff999d226408b1ecb5d84",
+            "TERMS.md": "4564d252779846a42df3b5636e7ba0128dd895a6dd8c1e09359f6d6f611f9f7c",
+            "TERMS_ja.md": "a160500b6276ae7048e21320d3c694e23e3d69fb5790d5a167553df300e7b599",
         },
         retiredEntryHashes: [
+            // 0.19.4
+            "17569fddf00f885d050e63f07839cb3d01b1e9e6a4197fbfc2bd88983e049ece",
             // 0.19.3
             "d3fd03d325b5d85c4da2bd279365373f2c95465c6b63dd2fbbdbbd8ececa32d9",
             // 0.19.2

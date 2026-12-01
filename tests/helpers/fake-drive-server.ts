@@ -152,6 +152,19 @@ export class FakeDriveServer {
         return item;
     }
 
+    /** Items moved to Drive's trash (with everything in them), by id */
+    readonly trashBin = new Map<string, DriveItem>();
+
+    private moveToTrash(id: string): void {
+        for (const child of [...this.items.values()]) {
+            if (child.parents.includes(id)) this.moveToTrash(child.id);
+        }
+        const item = this.items.get(id);
+        if (item) this.trashBin.set(id, item);
+        this.items.delete(id);
+        this.record(id);
+    }
+
     private remove(id: string): void {
         for (const child of [...this.items.values()]) {
             if (child.parents.includes(id)) this.remove(child.id);
@@ -338,13 +351,20 @@ export class FakeDriveServer {
                 return new Response(null, { status: 204 });
             }
             if (method === "PATCH") {
+                const raw = await this.bodyBytes(init);
+                const patch = raw.length ? (JSON.parse(new TextDecoder().decode(raw)) as { trashed?: boolean }) : {};
+                if (patch.trashed === true) {
+                    // Gone from every listing, as a deletion; kept for the tests (Drive's trash)
+                    this.moveToTrash(item.id);
+                    return this.json({ ...this.meta(item), trashed: true });
+                }
                 const add = qs.get("addParents");
                 const rem = qs.get("removeParents");
                 const gone = add ? this.parentMissing([add]) : null;
                 if (gone) return gone;
                 if (rem) item.parents = item.parents.filter((x) => x !== rem);
                 if (add && !item.parents.includes(add)) item.parents.push(add);
-                const bytes = await this.bodyBytes(init);
+                const bytes = raw;
                 if (bytes.length) {
                     const meta = JSON.parse(new TextDecoder().decode(bytes)) as { name?: string };
                     if (meta.name) item.name = meta.name;

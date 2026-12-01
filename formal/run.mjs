@@ -49,6 +49,15 @@ const RUNS = [
     { spec: "FolderTree", cfg: "FolderTreeNoById", expect: ["NoCopyInCloud"] },
     { spec: "FolderTree", cfg: "FolderTreeNoOneId", expect: ["NoCopyInCloud"] },
     { spec: "FolderTree", cfg: "FolderTreeNoList", expect: ["Converged", "NoCopyInCloud"] },
+    { spec: "VaultAccess", cfg: "VaultAccess", expect: "pass" },
+    { spec: "VaultAccess", cfg: "VaultAccess3", expect: "pass" },
+    { spec: "VaultAccess", cfg: "VaultAccessLegacy", expect: ["NoDeadEnd"] },
+    { spec: "VaultAccess", cfg: "VaultAccessNoCopy", expect: ["NoNeedlessLoss"] },
+    { spec: "VaultAccess", cfg: "VaultAccessNoVerifyCode", expect: ["NoMixedVault"] },
+    { spec: "VaultAccess", cfg: "VaultAccessNoRebuild", expect: ["NoDeadEnd"] },
+    { spec: "VaultAccess", cfg: "VaultAccessNoAskPlain", expect: ["NoMixedVault"] },
+    { spec: "VaultAccess", cfg: "VaultAccessNoKeyCheck", expect: ["NoMixedVault"] },
+    { spec: "VaultAccess", cfg: "VaultAccessNoLostLock", expect: ["NoMixedVault", "NoGarbage"] },
     { spec: "FolderTree", cfg: "FolderTreeNoBase", expect: ["Converged", "NoCopyInCloud"] },
 ];
 

@@ -13,6 +13,35 @@ export const MIGRATION_LOCK_FILENAME = "migration.lock";
 /** A migration lock older than this is a leftover of an abandoned conversion. */
 export const MIGRATION_LOCK_STALE_MS = 24 * 3600 * 1000;
 
+/**
+ * What the vault folder on the cloud holds, as far as this device can tell
+ * without a key (see VaultLockService.inspectVault).
+ * - lock: the vault-lock is there, or not
+ * - data: the shared index of the vault is missing ("none": an empty or new
+ *   folder), readable as it is ("plain": a vault without the add-on), or not
+ *   ("encrypted": a vault of the add-on)
+ * - copy: this device keeps its own copy of a vault-lock
+ */
+export interface VaultInspection {
+    lock: "present" | "missing";
+    data: "none" | "plain" | "encrypted";
+    copy: boolean;
+}
+
+/** Decrypts with the key a device holds (the add-on's engine, or a second instance of it) */
+export interface VaultKeyHolder {
+    isChunkedFormat(data: ArrayBuffer): boolean;
+    decryptChunked(data: ArrayBuffer): Promise<ArrayBuffer>;
+    decryptFromBlob(blob: ArrayBuffer): Promise<ArrayBuffer>;
+}
+
+/**
+ * Whether a key opens the vault's files: "match", "mismatch", or there is
+ * nothing to tell it by ("no-data": no shared index; "plain": a vault without
+ * the add-on).
+ */
+export type VaultKeyCheck = "match" | "mismatch" | "no-data" | "plain";
+
 export interface MigrationLock {
     id: string;
     deviceId: string;
@@ -50,7 +79,60 @@ export class VaultLockService {
      * rebuilt folder could be opened after the next start. With the copy, the
      * first device that finds the folder replaced puts the lock back.
      */
-    copy: { load(): Promise<string | null>; save(blob: string): Promise<void> } | null = null;
+    copy: { load(): Promise<string | null>; save(blob: string): Promise<void>; clear?(): Promise<void> } | null = null;
+
+    /**
+     * The shared index of the vault (the file every device reads first): its
+     * cloud path, and how to tell one that is readable as it is. Set by the
+     * owner; without it the vault's data counts as unknown ("none").
+     */
+    remoteIndex: { path: string; isPlain(bytes: ArrayBuffer): Promise<boolean> } | null = null;
+
+    /** The shared index as stored, or null when the vault has none */
+    private async rawIndex(): Promise<ArrayBuffer | null> {
+        if (!this.remoteIndex) return null;
+        const meta = await this.baseAdapter.getFileMetadata(this.remoteIndex.path);
+        return meta ? await this.baseAdapter.downloadFile(meta.id) : null;
+    }
+
+    private async dataKind(bytes: ArrayBuffer | null): Promise<VaultInspection["data"]> {
+        if (!bytes || !this.remoteIndex) return "none";
+        return (await this.remoteIndex.isPlain(bytes)) ? "plain" : "encrypted";
+    }
+
+    /** See VaultInspection. Reads the lock's metadata and the shared index. */
+    async inspectVault(): Promise<VaultInspection> {
+        const [lock, bytes, copy] = await Promise.all([
+            this.checkForLockFile(),
+            this.rawIndex(),
+            this.copy?.load().catch(() => null) ?? Promise.resolve(null),
+        ]);
+        return { lock: lock ? "present" : "missing", data: await this.dataKind(bytes), copy: !!copy };
+    }
+
+    /** See VaultKeyCheck. Nothing of the engine changes. */
+    async checkKey(key: VaultKeyHolder): Promise<VaultKeyCheck> {
+        const bytes = await this.rawIndex();
+        const kind = await this.dataKind(bytes);
+        if (kind !== "encrypted" || !bytes) return kind === "plain" ? "plain" : "no-data";
+        try {
+            if (key.isChunkedFormat(bytes)) await key.decryptChunked(bytes);
+            else await key.decryptFromBlob(bytes);
+            return "match";
+        } catch {
+            return "mismatch";
+        }
+    }
+
+    /** This device's copy of the vault-lock, if it keeps one */
+    async loadCopy(): Promise<string | null> {
+        return (await this.copy?.load().catch(() => null)) ?? null;
+    }
+
+    /** Forget this device's copy (the vault no longer uses the add-on) */
+    async clearCopy(): Promise<void> {
+        await this.copy?.clear?.();
+    }
 
     private async keepCopy(blob: string): Promise<void> {
         try {
@@ -73,8 +155,18 @@ export class VaultLockService {
         return "restored";
     }
 
+    /** The cloud id of the vault-lock last seen by this device (see isLockFile) */
+    private lockFileId: string | null = null;
+
     private async findLockFile(): Promise<CloudFile | null> {
-        return await this.baseAdapter.getFileMetadata(vaultLockPath());
+        const meta = await this.baseAdapter.getFileMetadata(vaultLockPath());
+        if (meta) this.lockFileId = meta.id;
+        return meta;
+    }
+
+    /** Whether a cloud file is the vault-lock this device last saw (to notice its removal) */
+    isLockFile(fileId: string): boolean {
+        return this.lockFileId !== null && fileId === this.lockFileId;
     }
 
     async checkForLockFile(): Promise<boolean> {
@@ -93,7 +185,8 @@ export class VaultLockService {
     async uploadLockFileToAdapter(adapter: CloudAdapter, blob: string): Promise<void> {
         const content = new TextEncoder().encode(blob).buffer;
         const existing = await adapter.getFileMetadata(vaultLockPath());
-        await adapter.uploadFile(vaultLockPath(), content, Date.now(), existing?.id);
+        const file = await adapter.uploadFile(vaultLockPath(), content, Date.now(), existing?.id);
+        if (adapter === this.baseAdapter && file?.id) this.lockFileId = file.id;
         await this.keepCopy(blob);
     }
 
