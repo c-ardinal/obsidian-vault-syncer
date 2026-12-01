@@ -49,6 +49,12 @@ export interface PendingBackupCleanup {
      * files and the trash's copies read only with the key this device held
      */
     oldUsesAddon?: boolean;
+    /**
+     * The old folder cannot be opened (a rebuild): it goes to the cloud's trash
+     * as it is, nothing is taken from it. The record still tells how far the
+     * swap got (see recoverInterruptedSwap).
+     */
+    unreadable?: boolean;
     /** Late versions the cleanup could not bring in (ConversionBase.skipped) */
     skipped?: Record<string, string>;
     /** The old folder is gone, the trash still holds copies made before the conversion (see convertTrash) */
@@ -686,6 +692,12 @@ export class MigrationService {
         try {
             const appRootId = await this.baseAdapter.getAppRootId();
             const folderId = await this.lockService.getFolderId(rec.backupName, appRootId);
+            if (rec.unreadable) {
+                // A rebuild whose app stopped after the swap: nothing in it can be read
+                if (folderId === rec.backupId) await this.discardUnreadable(folderId, rec.backupName);
+                await this.savePendingCleanup(null);
+                return;
+            }
             if (folderId !== rec.backupId) {
                 // Deleted already (the trash is what may be left to do), or removed
                 // or replaced by hand: nothing left to bring in
@@ -996,7 +1008,13 @@ export class MigrationService {
 
         // On disk before the swap: an app that dies right after it still knows of
         // the old folder at its next start
-        if (originalId && !rebuild) {
+        if (originalId && rebuild) {
+            try {
+                await this.savePendingCleanup({ backupName, backupId: originalId, scan: {}, base: {}, unreadable: true });
+            } catch (e) {
+                await this.ctx.log(`[Migration] Could not record the old folder before the swap: ${String(e)}`, "warn");
+            }
+        } else if (originalId) {
             try {
                 await this.savePendingCleanup({
                     backupName,
@@ -1070,6 +1088,7 @@ export class MigrationService {
             // after a while; a recovery code found later still opens it there), with
             // the copies the plugin's trash kept of its files
             await this.discardUnreadable(originalId, backupName);
+            await this.savePendingCleanup(null).catch(() => {});
         } else if (originalId) {
             let deleted = false;
             if (soleDevice || (await this.oldFolderUnchanged(backupName))) {

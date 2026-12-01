@@ -347,6 +347,42 @@ describe("the vault-lock missing, the files still there (R2)", () => {
     });
 });
 
+describe("a rebuild whose app stops in the middle of the swap", () => {
+    it("is completed at the next start, and the old folder still goes to the trash", async () => {
+        const { t, a } = await converted();
+        const oldFolder = t.vaultFolder()!.id;
+        await t.remove(t.lockItem()!.id);
+        await a.dev.restart();
+        const lock = a.dev.sm.vaultLockService;
+        const rename = lock.renameFolder.bind(lock);
+        let renames = 0;
+        let stopped = false;
+        lock.renameFolder = async (id: string, name: string) => {
+            if (++renames === 2) {
+                stopped = true;
+                return new Promise<void>(() => {}); // the app is gone before the second rename
+            }
+            return rename(id, name);
+        };
+        const svc = a.dev.sm.migrationService;
+        const temp = await svc.startRebuild("addon", "new-pw");
+        await svc.runMigration(temp, () => {});
+        void svc.finalizeMigration(temp);
+        for (let i = 0; i < 50 && !stopped; i++) await vi.advanceTimersByTimeAsync(100);
+        expect(stopped).toBe(true);
+        expect(t.vaultFolder()).toBeUndefined();
+
+        await a.dev.restart();
+        await t.trySync(a.dev);
+        expect(t.vaultFolder()).toBeDefined();
+        await t.unlock(a, "new-pw");
+        for (let i = 0; i < 2; i++) await t.sync(a.dev);
+        expect(Object.keys(t.keysInVault()).sort()).toEqual(["dir/two.md", "one.md"]);
+        expect(new Set(Object.values(t.keysInVault()))).toEqual(new Set([a.engine.key]));
+        expect(t.server.trashBin.has(oldFolder)).toBe(true);
+    });
+});
+
 describe("the vault made plain on another device (R3)", () => {
     it("an unlocked device stops, asks, and never puts its lock into the plain vault", async () => {
         const { t, a, b } = await converted();
