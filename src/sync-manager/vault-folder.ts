@@ -335,7 +335,14 @@ export async function followVaultFolder(
     const known = knownRoot.get(ctx);
     if (known === current) return false;
     const hasEntries = Object.keys(ctx.localIndex).length > 0 || Object.keys(ctx.index).length > 0;
-    if (!known || !hasEntries) {
+    if (!known) {
+        knownRoot.set(ctx, current);
+        return false;
+    }
+    if (!hasEntries) {
+        // Nothing to rebase, but the new folder must still be one this device can
+        // read (made plain, or built with a new key elsewhere): checked first
+        await canRead();
         knownRoot.set(ctx, current);
         return false;
     }

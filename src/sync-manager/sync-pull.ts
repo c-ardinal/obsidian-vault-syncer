@@ -952,6 +952,10 @@ async function pullChanges(ctx: SyncContext): Promise<boolean> {
 
     if (!remoteIndexMeta) {
         await ctx.log("[Smart Pull] No remote index found. Skipping pull.", "debug");
+        // An empty vault has no index whose changes would tell that its folder was
+        // replaced (converted or built anew on another device): the folder is looked
+        // up again by name at the next sync, which then checks it like any other
+        ctx.adapter.reset();
         return false;
     }
 

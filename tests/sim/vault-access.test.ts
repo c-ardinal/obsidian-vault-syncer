@@ -429,6 +429,39 @@ describe("the vault made plain on another device (R3)", () => {
     });
 });
 
+describe("a device whose vault was empty", () => {
+    for (const how of ["stopped", "rebuilt"] as const) {
+        it(`still checks a replaced folder (${how} on another device)`, async () => {
+            const t = await setup();
+            const a = await t.make("A");
+            const b = await t.make("B");
+            for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
+            await t.convert(a.dev);
+            await t.sync(b.dev);
+            await t.unlock(b);
+            for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
+            expect(b.engine.key).toBe(a.engine.key);
+            // Nothing of the vault in B's indexes (an empty vault, synced before)
+            const sm = b.dev.sm as unknown as { localIndex: object; index: object };
+            sm.localIndex = {};
+            sm.index = {};
+
+            if (how === "stopped") await t.stop(a);
+            else {
+                await t.rebuild(a, "addon", "new-pw");
+                await t.unlock(a, "new-pw");
+            }
+            await a.dev.userCreate("a.md", "a\n");
+            await t.sync(a.dev);
+            // (the first sync may still look at the old folder; the next one finds the new)
+            await t.trySync(b.dev);
+            await t.trySync(b.dev, "timer-sync");
+            expect(t.notices.B).toContain(how === "stopped" ? "noticeVaultMadePlain" : "noticeVaultKeyChanged");
+            expect(t.notices.B).not.toContain("noticeE2EEDecryptFailed");
+        });
+    }
+});
+
 describe("the vault built anew with a new key elsewhere (R4)", () => {
     it("a device with the old key stops once, locks itself and uploads nothing", async () => {
         const { t, a, b } = await converted();
