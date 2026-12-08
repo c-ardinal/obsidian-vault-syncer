@@ -106,7 +106,9 @@ describe("DrivePathResolver", () => {
 
         it("should create app root when not found", async () => {
             http.fetchWithAuth
-                // App root search: not found
+                // App root search at the top of My Drive: not found
+                .mockResolvedValueOnce(jsonResponse({ files: [] }))
+                // App root search anywhere: not found
                 .mockResolvedValueOnce(jsonResponse({ files: [] }))
                 // Create app root
                 .mockResolvedValueOnce(jsonResponse({ id: "new-app-root" }))
@@ -117,17 +119,15 @@ describe("DrivePathResolver", () => {
             expect(resolver.appRootId).toBe("new-app-root");
 
             // Verify createFolder was called with POST
-            const createCall = http.fetchWithAuth.mock.calls[1];
+            const createCall = http.fetchWithAuth.mock.calls[2];
             expect(createCall[0]).toBe("https://www.googleapis.com/drive/v3/files");
             expect(createCall[1].method).toBe("POST");
         });
 
-        it("should create vault root when not found locally or globally", async () => {
+        it("should create vault root when not found in the app root", async () => {
             http.fetchWithAuth
                 .mockResolvedValueOnce(jsonResponse({ files: [{ id: "app-root" }] }))
                 // Vault not in app root
-                .mockResolvedValueOnce(jsonResponse({ files: [] }))
-                // Global search: not found
                 .mockResolvedValueOnce(jsonResponse({ files: [] }))
                 // Create vault
                 .mockResolvedValueOnce(jsonResponse({ id: "new-vault" }));
@@ -136,24 +136,43 @@ describe("DrivePathResolver", () => {
             expect(resolver.vaultRootId).toBe("new-vault");
         });
 
-        it("should adopt globally found vault and move to app root", async () => {
+        it("never takes or moves a folder of the vault's name from elsewhere in Drive", async () => {
+            // External audit 2026-12-08 (C-06): a search of the whole Drive took a
+            // folder of that name inside another vault (or a trash copy) and moved it here.
             http.fetchWithAuth
                 .mockResolvedValueOnce(jsonResponse({ files: [{ id: "app-root" }] }))
-                // Vault not in app root
                 .mockResolvedValueOnce(jsonResponse({ files: [] }))
-                // Global search: found in another parent
-                .mockResolvedValueOnce(jsonResponse({ files: [{ id: "global-vault", name: "TestVault", parents: ["other-parent"], modifiedTime: "2025-01-01T00:00:00Z" }] }))
-                // PATCH to move
-                .mockResolvedValueOnce(jsonResponse({}));
+                .mockResolvedValueOnce(jsonResponse({ id: "new-vault" }));
 
             await resolver.ensureRootFolders();
-            expect(resolver.vaultRootId).toBe("global-vault");
+            expect(resolver.vaultRootId).toBe("new-vault");
+            const calls = http.fetchWithAuth.mock.calls as [string, RequestInit | undefined][];
+            expect(calls.some(([, init]) => init?.method === "PATCH")).toBe(false);
+            const vaultQueries = calls
+                .map(([url]) => decodeURIComponent(url))
+                .filter((url) => url.includes("name = 'TestVault'"));
+            expect(vaultQueries.length).toBe(1);
+            expect(vaultQueries[0]).toContain("'app-root' in parents");
+        });
 
-            // Verify PATCH call for move
-            const patchCall = http.fetchWithAuth.mock.calls[3];
-            expect(patchCall[0]).toContain("addParents=app-root");
-            expect(patchCall[0]).toContain("removeParents=other-parent");
-            expect(patchCall[1].method).toBe("PATCH");
+        it("prefers the app root at the top of My Drive over a same-named folder elsewhere", async () => {
+            http.fetchWithAuth
+                .mockResolvedValueOnce(jsonResponse({ files: [{ id: "top-app-root", parents: ["root"] }] }))
+                .mockResolvedValueOnce(jsonResponse({ files: [{ id: "vault-1", name: "TestVault", modifiedTime: "2025-01-01T00:00:00Z" }] }));
+
+            await resolver.ensureRootFolders();
+            expect(resolver.appRootId).toBe("top-app-root");
+            expect(decodeURIComponent(http.fetchWithAuth.mock.calls[0][0])).toContain("'root' in parents");
+        });
+
+        it("finds an app root the user moved away from the top of My Drive", async () => {
+            http.fetchWithAuth
+                .mockResolvedValueOnce(jsonResponse({ files: [] }))
+                .mockResolvedValueOnce(jsonResponse({ files: [{ id: "moved-app-root", parents: ["some-folder"] }] }))
+                .mockResolvedValueOnce(jsonResponse({ files: [{ id: "vault-1", name: "TestVault", modifiedTime: "2025-01-01T00:00:00Z" }] }));
+
+            await resolver.ensureRootFolders();
+            expect(resolver.appRootId).toBe("moved-app-root");
         });
 
         it("should return cached promise on concurrent calls", async () => {
@@ -511,7 +530,6 @@ describe("DrivePathResolver", () => {
         const missingVault = () =>
             http.fetchWithAuth
                 .mockResolvedValueOnce(jsonResponse({ files: [{ id: "app-root" }] }))
-                .mockResolvedValueOnce(jsonResponse({ files: [] }))
                 .mockResolvedValueOnce(jsonResponse({ files: [] }));
 
         it("is asked with the folders next to the vault before one is created", async () => {

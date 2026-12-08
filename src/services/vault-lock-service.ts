@@ -78,6 +78,11 @@ export class VaultLockService {
      * along, and the devices would rebuild the vault without it: nothing in the
      * rebuilt folder could be opened after the next start. With the copy, the
      * first device that finds the folder replaced puts the lock back.
+     *
+     * Only a lock this device wrote, or opened with the password, is kept. A lock
+     * that was only read is not: written anew elsewhere (another password, or a
+     * wrong recovery code), it replaced the one copy that still opened the vault
+     * here, and the recovery screen could no longer offer it back.
      */
     copy: { load(): Promise<string | null>; save(blob: string): Promise<void>; clear?(): Promise<void> } | null = null;
 
@@ -177,9 +182,12 @@ export class VaultLockService {
         const meta = await this.findLockFile();
         if (!meta) throw new Error("vault-lock.vault not found.");
         const content = await this.baseAdapter.downloadFile(meta.id);
-        const blob = new TextDecoder().decode(content);
+        return new TextDecoder().decode(content);
+    }
+
+    /** A lock this device opened with the password: kept as this device's copy (see copy) */
+    async keepOpenedCopy(blob: string): Promise<void> {
         await this.keepCopy(blob);
-        return blob;
     }
 
     /** Returns the cloud id of the vault-lock written */

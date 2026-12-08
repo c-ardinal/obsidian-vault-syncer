@@ -58,3 +58,31 @@ describe("remote trash on Google Drive", () => {
         expect((await listTrash(adapter)).map((t) => t.originalPath)).toEqual(["new.md"]);
     });
 });
+
+describe("writes by id to an item in Drive's own trash", () => {
+    // Drive accepts a write to a trashed item and keeps it in the trash: an edit
+    // sent by a device that has not seen the removal yet vanished. It counts as gone.
+    function trashedAnswers(server: FakeDriveServer, id: string): FakeDriveServer["fetch"] {
+        const real = server.fetch;
+        return async (url, init) => {
+            const res = await real(url, init);
+            if (!res.ok || res.status === 308 || !res.headers.get("content-type")?.includes("json")) return res;
+            const body = (await res.clone().json()) as Record<string, unknown>;
+            if (body.id !== id) return res;
+            return new Response(JSON.stringify({ ...body, trashed: true }), { status: res.status, headers: res.headers });
+        };
+    }
+
+    it("fails as not found for a simple upload, a resumable upload and a move", async () => {
+        const { adapter, server } = driveOnFake();
+        const f = await adapter.uploadFile("a.md", bytes("v1"), 1000);
+        const drive = adapter as unknown as { http: { limitedFetch: FakeDriveServer["fetch"] } };
+        drive.http.limitedFetch = trashedAnswers(server, f.id);
+
+        await expect(adapter.uploadFile("a.md", bytes("v2"), 2000, f.id)).rejects.toMatchObject({ kind: "not-found" });
+        await expect(adapter.uploadFileResumable!("a.md", bytes("v3"), 3000, f.id)).rejects.toMatchObject({
+            kind: "not-found",
+        });
+        await expect(adapter.moveFile(f.id, "b.md", "")).rejects.toMatchObject({ kind: "not-found" });
+    });
+});

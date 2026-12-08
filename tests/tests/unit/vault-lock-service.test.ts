@@ -162,12 +162,17 @@ describe("VaultLockService", () => {
             return kept;
         };
 
-        it("is saved whenever the lock is read or written", async () => {
+        it("is saved when the lock is written here or opened here, not when only read", async () => {
+            // External audit 2026-12-08 (C-03): a read replaced the copy with a lock
+            // written elsewhere (one this device may not open): the copy that still
+            // opened the vault was gone, and the recovery screen could not offer it.
             const kept = withCopy();
             await svc.uploadLockFile("first");
             expect(kept.blob).toBe("first");
             adapter._store.set(vaultLockPath(), { id: "lock1", content: encode("changed elsewhere") });
-            await svc.downloadLockFile();
+            expect(await svc.downloadLockFile()).toBe("changed elsewhere");
+            expect(kept.blob).toBe("first");
+            await svc.keepOpenedCopy("changed elsewhere");
             expect(kept.blob).toBe("changed elsewhere");
         });
 
@@ -192,15 +197,16 @@ describe("VaultLockService", () => {
             expect(adapter._store.has(vaultLockPath())).toBe(false);
         });
 
-        it("a failing copy does not fail the read", async () => {
+        it("a failing copy does not fail the write", async () => {
             svc.copy = {
                 load: async () => null,
                 save: async () => {
                     throw new Error("disk full");
                 },
             };
-            adapter._store.set(vaultLockPath(), { id: "lock1", content: encode("blob") });
-            expect(await svc.downloadLockFile()).toBe("blob");
+            await svc.uploadLockFile("blob");
+            await svc.keepOpenedCopy("blob");
+            expect(new TextDecoder().decode(adapter._store.get(vaultLockPath())!.content)).toBe("blob");
         });
     });
 

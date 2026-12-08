@@ -1357,8 +1357,11 @@ describe("vault converted while another device runs (Drive)", () => {
                         if (converted) {
                             await t.convert(b.dev);
                             await t.sync(a.dev);
-                            // (the unlock dialog reads the vault-lock from the cloud)
-                            await a.engine.unlockVault(await a.dev.sm.vaultLockService.downloadLockFile(), PASSWORD);
+                            // (the unlock dialog reads the vault-lock from the cloud, and keeps
+                            // it as this device's copy once the password opened it)
+                            const opened = await a.dev.sm.vaultLockService.downloadLockFile();
+                            await a.engine.unlockVault(opened, PASSWORD);
+                            await a.dev.sm.vaultLockService.keepOpenedCopy(opened);
                             for (let i = 0; i < 2; i++) for (const x of [a, b]) await t.sync(x.dev);
                             // The old folder is checked and deleted
                             vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
