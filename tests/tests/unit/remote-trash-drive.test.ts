@@ -85,4 +85,26 @@ describe("writes by id to an item in Drive's own trash", () => {
         });
         await expect(adapter.moveFile(f.id, "b.md", "")).rejects.toMatchObject({ kind: "not-found" });
     });
+
+    it("sends nothing by an id a read saw in the trash (its content there stays as kept)", async () => {
+        const { adapter, server } = driveOnFake();
+        const f = await adapter.uploadFile("a.md", bytes("v1"), 1000);
+        const drive = adapter as unknown as { http: { limitedFetch: FakeDriveServer["fetch"] } };
+        const marked = trashedAnswers(server, f.id);
+        const writes: string[] = [];
+        drive.http.limitedFetch = async (url, init) => {
+            if (init?.method && init.method !== "GET") writes.push(`${init.method} ${String(url)}`);
+            return marked(url, init);
+        };
+
+        // The push looks the file up by id right before it uploads
+        expect(await adapter.getFileMetadataById(f.id)).toBeNull();
+        await expect(adapter.uploadFile("a.md", bytes("v2"), 2000, f.id)).rejects.toMatchObject({ kind: "not-found" });
+        await expect(adapter.uploadFileResumable!("a.md", bytes("v3"), 3000, f.id)).rejects.toMatchObject({
+            kind: "not-found",
+        });
+        await expect(adapter.moveFile(f.id, "b.md", "")).rejects.toMatchObject({ kind: "not-found" });
+        expect(writes).toEqual([]);
+        expect(new TextDecoder().decode(await adapter.downloadFile(f.id))).toBe("v1");
+    });
 });

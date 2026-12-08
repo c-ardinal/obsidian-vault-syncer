@@ -308,6 +308,7 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
                 `https://www.googleapis.com/drive/v3/files/${fileId}?fields=id,md5Checksum,trashed`,
             );
             const file = (await response.json()) as DriveFile;
+            this.noteTrashed(fileId, file.trashed);
             return file.id && !file.trashed ? (file.md5Checksum ?? null) : null;
         } catch (e) {
             if (isNotFound(e)) return null;
@@ -332,6 +333,7 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
         }
 
         // Handle deleted/trashed files as null
+        this.noteTrashed(fileId, file.trashed);
         if (!file.id || file.trashed) return null;
 
         // Report where the file IS, never where the caller believes it to be. A file
@@ -415,6 +417,7 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
 
         let data: DriveFile;
         if (activeFileId) {
+            this.refuseKnownTrashed(activeFileId, path);
             const response = await this.http.fetchWithAuth(
                 `https://www.googleapis.com/upload/drive/v3/files/${activeFileId}?uploadType=multipart&fields=id,md5Checksum,size,trashed`,
                 init(metadata),
@@ -496,6 +499,7 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
         let method: string;
 
         if (activeFileId) {
+            this.refuseKnownTrashed(activeFileId, path);
             initUrl = `https://www.googleapis.com/upload/drive/v3/files/${activeFileId}?uploadType=resumable&fields=id,md5Checksum,size,trashed`;
             method = "PATCH";
         } else {
@@ -603,6 +607,23 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
         return result;
     }
 
+    /**
+     * Ids last seen in Drive's trash (by any read of this adapter: a lookup by id,
+     * the change feed). A write by such an id is refused before anything is sent:
+     * sent, it replaced the content of the item kept in the trash (when the trash
+     * copy of a deletion could not be made, that item is the only one kept).
+     */
+    private readonly trashedIds = new Set<string>();
+
+    private noteTrashed(fileId: string, trashed: boolean | undefined): void {
+        if (trashed) this.trashedIds.add(fileId);
+        else this.trashedIds.delete(fileId);
+    }
+
+    private refuseKnownTrashed(fileId: string, path: string): void {
+        if (this.trashedIds.has(fileId)) throw new CloudError(`In the trash, not written: ${path}`, "not-found", 404);
+    }
+
     async deleteFile(fileId: string): Promise<void> {
         await this.http.fetchWithAuth(`https://www.googleapis.com/drive/v3/files/${fileId}`, {
             method: "DELETE",
@@ -615,6 +636,7 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ trashed: true }),
         });
+        this.trashedIds.add(fileId);
     }
 
     async moveFile(
@@ -623,6 +645,7 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
         newParentPath: string | null,
         origin: "vault" | "outside" = "vault",
     ): Promise<CloudFile> {
+        this.refuseKnownTrashed(fileId, newName);
         // 1. 現在のファイルの親フォルダを取得
         const currentMeta = await this.http.fetchWithAuth(
             `https://www.googleapis.com/drive/v3/files/${fileId}?fields=id,name,parents,modifiedTime,size,md5Checksum,trashed`,
@@ -712,6 +735,7 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
                 `https://www.googleapis.com/drive/v3/files/${fileId}?fields=id,trashed`,
             );
             const data = (await response.json()) as Partial<DriveFile>;
+            this.noteTrashed(fileId, data.trashed);
             return !!data.id && !data.trashed;
         } catch (e) {
             if (isNotFound(e)) return false;
@@ -770,6 +794,7 @@ export class GoogleDriveAdapter implements OAuthCloudAdapter {
                     c.file.name !== this.vaultName ||
                     (!!appRoot && !!c.file.parents && !c.file.parents.includes(appRoot))),
         );
+        for (const c of data.changes || []) if (c.file) this.noteTrashed(c.fileId, c.file.trashed);
         if (rootGone) {
             // The folder is looked up again where a sync starts (getVaultRootId),
             // never in the middle of one: its indexes describe the old folder
