@@ -349,6 +349,8 @@ export default class VaultSyncer extends Plugin {
                         try {
                             await this.syncManager.cryptoEngine?.unlockVault(blob, savedPassword);
                             autoUnlocked = true;
+                            // Opened with the saved password: this device's copy from now on
+                            // (keepOpenedCopy never fails the unlock; the copy is a reserve)
                             await this.syncManager.vaultLockService.keepOpenedCopy(blob);
                             await this.upgradeVaultLockIfNeeded(savedPassword);
                             await this.syncManager.log("Vault auto-unlocked using saved password.", "info");
