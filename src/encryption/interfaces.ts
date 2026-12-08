@@ -81,6 +81,11 @@ export interface E2EEPluginContext {
         checkKey(key: VaultKeyHolder): Promise<VaultKeyCheck>;
         /** This device's copy of the vault-lock, if it keeps one */
         loadCopy(): Promise<string | null>;
+        /**
+         * A lock just opened with the password on this device: kept as its copy.
+         * A lock only read is not kept (it may be one this device cannot open).
+         */
+        keepOpenedCopy(blob: string): Promise<void>;
     };
     /**
      * The cloud vault no longer uses the add-on: this device stops using it too

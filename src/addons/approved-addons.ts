@@ -48,11 +48,11 @@ export const APPROVED_ADDONS: ApprovedAddon[] = [
         source: {
             repo: "c-ardinal/obsidian-vault-syncer-e2ee-engine",
             // 0.19.5
-            commit: "a35297bb52c2a5af1941a70a83a3a2dfe93e4c31",
+            commit: "d721f63ea3856e2aa916aea457fbc37aa390c21f",
         },
         files: {
             "addon.json": "228ed4599a58a1dda7254096ba70c10804d3446d66509517aa1a913fd52db872",
-            "e2ee-engine.js": "41223ea76a57ed946dc9b84c4534a8b5b311a3cbeb22fa755314c7e8dfeb4c86",
+            "e2ee-engine.js": "a7b0dbc9788de19a5f8f197a84753820c406afa36faf025a2eb7b662b362506d",
             "TERMS.md": "4564d252779846a42df3b5636e7ba0128dd895a6dd8c1e09359f6d6f611f9f7c",
             "TERMS_ja.md": "a160500b6276ae7048e21320d3c694e23e3d69fb5790d5a167553df300e7b599",
         },

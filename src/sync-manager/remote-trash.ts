@@ -4,7 +4,7 @@ import type {
     RemoteDeletionStrategy,
     RemoteDeletionTarget,
 } from "./remote-deletion";
-import { immediateRemoteDeletion } from "./remote-deletion";
+import { immediateRemoteDeletion, removeNow } from "./remote-deletion";
 import { cloudErrorKind } from "../cloud-adapters/cloud-error";
 import { CtxState } from "./context-state";
 
@@ -27,8 +27,12 @@ import { CtxState } from "./context-state";
  * revision history is not copied.
  *
  * A folder deletion copies the synced files inside it, then removes the folder.
- * When the cloud cannot copy (no copy support, storage full), the removal goes
- * ahead without a copy rather than leaving the deletion stuck.
+ * When a copy cannot be made (storage full, the copy refused), the item goes to
+ * the cloud's own trash instead of being removed for good: it can still be
+ * brought back from there, and the deletion does not stay stuck (storage full
+ * would hold it for good). A cloud without a trash of its own keeps the item and
+ * the deletion is tried again at the next sync. Removed for good without a copy
+ * only when the user turned the trash off.
  */
 
 const TRASH_ROOT_PREFIX = ".vault-syncer-trash_";
@@ -84,10 +88,10 @@ function joinPath(...parts: string[]): string {
     return parts.filter((p) => p !== "").join("/");
 }
 
-/** A copy that cannot be made by trying again: remove without one */
+/** A copy that cannot be made by trying again */
 function copyImpossible(e: unknown): boolean {
     const kind = cloudErrorKind(e);
-    return kind === "quota-exceeded" || kind === "permanent" || kind === "not-found";
+    return kind === "quota-exceeded" || kind === "permanent";
 }
 
 /** Keeps a copy of user deletions in the trash; everything else is removed as before. */
@@ -105,19 +109,30 @@ export class TrashRemoteDeletion implements RemoteDeletionStrategy {
             const day = trashDayOf(this.now());
             try {
                 if (target.kind === "folder") {
+                    // Recursive: the files of every folder inside too. A file gone
+                    // meanwhile has nothing to keep; the others are still copied.
                     for (const child of await base.listFiles(target.id)) {
                         if (child.kind !== "file") continue;
-                        await copyInto(trash, child.id, joinPath(day, target.path, child.path));
+                        await copyInto(trash, child.id, joinPath(day, target.path, child.path)).catch(skipGone);
                     }
                 } else {
-                    await copyInto(trash, target.id, joinPath(day, target.path));
+                    // Gone already: nothing to keep a copy of (the removal says so too)
+                    await copyInto(trash, target.id, joinPath(day, target.path)).catch(skipGone);
                 }
             } catch (e) {
                 if (!copyImpossible(e)) throw e;
+                // Without a copy, never removed for good: into the cloud's own trash.
+                // A cloud without one keeps the item; the deletion is tried again.
+                if (!base.trashItem) throw e;
+                return removeNow(adapter, target, (id) => base.trashItem!(id));
             }
         }
         await immediateRemoteDeletion.remove(adapter, target, reason);
     }
+}
+
+function skipGone(e: unknown): void {
+    if (cloudErrorKind(e) !== "not-found") throw e;
 }
 
 async function copyInto(trash: CloudAdapter, fileId: string, trashPath: string): Promise<void> {

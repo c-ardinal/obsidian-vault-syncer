@@ -43,10 +43,17 @@ export class RemovalDeclinedError extends Error {
     }
 }
 
-/** Remove through the adapter, after the target's last check */
-export async function removeNow(adapter: CloudAdapter, target: RemoteDeletionTarget): Promise<void> {
+/**
+ * Remove through the adapter (or `remove`, e.g. into the cloud's own trash),
+ * after the target's last check
+ */
+export async function removeNow(
+    adapter: CloudAdapter,
+    target: RemoteDeletionTarget,
+    remove: (id: string) => Promise<void> = (id) => adapter.deleteFile(id),
+): Promise<void> {
     if (target.stillRemovable && !(await target.stillRemovable())) throw new RemovalDeclinedError(target.path);
-    await adapter.deleteFile(target.id);
+    await remove(target.id);
 }
 
 export interface RemoteDeletionRecord extends Omit<RemoteDeletionTarget, "stillRemovable"> {

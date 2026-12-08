@@ -120,15 +120,23 @@ describe("remote trash on an adapter that cannot address another folder", () => 
 });
 
 describe("remote trash when a copy cannot be made", () => {
-    it("removes without a copy when the storage is full, and retries later on a network error", async () => {
+    // External audit 2026-12-08 (C-05): a copy that failed (storage full, refused)
+    // let the removal go ahead for good, with nothing kept anywhere.
+    it("moves the item to the cloud's own trash when the storage is full, and retries later on a network error", async () => {
         const { CloudError } = await import("../../../src/cloud-adapters/cloud-error");
         const cloud = new MockCloudAdapter();
         cloud.cloneRoots = true;
+        const trashed: string[] = [];
+        (cloud as unknown as { trashItem(id: string): Promise<void> }).trashItem = async (id) => {
+            trashed.push(id);
+        };
+        const removed = vi.spyOn(cloud, "deleteFile");
         const strategy = new TrashRemoteDeletion(() => 30);
         const f = await cloud.uploadFile("a.md", bytes("A"), 1);
         cloud.setErrorOnMethod("copyFile", new CloudError("full", "quota-exceeded", 403));
         await strategy.remove(cloud, { id: f.id, path: "a.md", kind: "file" }, "user-file");
-        expect(await cloud.fileExistsById(f.id)).toBe(false);
+        expect(trashed).toEqual([f.id]);
+        expect(removed).not.toHaveBeenCalled();
 
         const g = await cloud.uploadFile("b.md", bytes("B"), 1);
         cloud.setErrorOnMethod("copyFile", new CloudError("offline", "network"));
@@ -136,6 +144,57 @@ describe("remote trash when a copy cannot be made", () => {
             strategy.remove(cloud, { id: g.id, path: "b.md", kind: "file" }, "user-file"),
         ).rejects.toThrow("offline");
         expect(await cloud.fileExistsById(g.id)).toBe(true);
+        expect(trashed).toEqual([f.id]);
+    });
+
+    it("keeps the item when no copy can be made and the cloud has no trash of its own", async () => {
+        const { CloudError } = await import("../../../src/cloud-adapters/cloud-error");
+        const cloud = new MockCloudAdapter();
+        cloud.cloneRoots = true;
+        const f = await cloud.uploadFile("a.md", bytes("A"), 1);
+        cloud.setErrorOnMethod("copyFile", new CloudError("refused", "permanent", 403));
+        await expect(
+            new TrashRemoteDeletion(() => 30).remove(cloud, { id: f.id, path: "a.md", kind: "file" }, "user-file"),
+        ).rejects.toThrow("refused");
+        expect(await cloud.fileExistsById(f.id)).toBe(true);
+    });
+
+    it("asks the last check before moving to the cloud's own trash", async () => {
+        const { CloudError } = await import("../../../src/cloud-adapters/cloud-error");
+        const { RemovalDeclinedError } = await import("../../../src/sync-manager/remote-deletion");
+        const cloud = new MockCloudAdapter();
+        cloud.cloneRoots = true;
+        const trashItem = vi.fn(async () => {});
+        (cloud as unknown as { trashItem: typeof trashItem }).trashItem = trashItem;
+        const folderId = cloud.addFakeFolder("Dir");
+        await cloud.uploadFile("Dir/a.md", bytes("A"), 1);
+        cloud.setErrorOnMethod("copyFile", new CloudError("full", "quota-exceeded", 403));
+        await expect(
+            new TrashRemoteDeletion(() => 30).remove(
+                cloud,
+                { id: folderId, path: "Dir", kind: "folder", stillRemovable: async () => false },
+                "user-folder",
+            ),
+        ).rejects.toBeInstanceOf(RemovalDeclinedError);
+        expect(trashItem).not.toHaveBeenCalled();
+    });
+
+    it("still copies the other files of a folder when one is gone meanwhile", async () => {
+        const { CloudError } = await import("../../../src/cloud-adapters/cloud-error");
+        const cloud = new MockCloudAdapter();
+        cloud.cloneRoots = true;
+        const folderId = cloud.addFakeFolder("Dir");
+        const a = await cloud.uploadFile("Dir/a.md", bytes("A"), 1);
+        await cloud.uploadFile("Dir/sub/b.md", bytes("B"), 1);
+        const trash = trashAdapterOf(cloud)!;
+        const copy = trash.copyFile!.bind(trash);
+        trash.copyFile = async (id, name, dir) => {
+            if (id === a.id) throw new CloudError("gone", "not-found", 404);
+            return copy(id, name, dir);
+        };
+        await new TrashRemoteDeletion(() => 30).remove(cloud, { id: folderId, path: "Dir", kind: "folder" }, "user-folder");
+        expect((await listTrash(cloud)).map((t) => t.originalPath)).toEqual(["Dir/sub/b.md"]);
+        expect(await cloud.fileExistsById(folderId)).toBe(false);
     });
 
     it("makes a new trash adapter when the cloud root folder changes", () => {

@@ -461,6 +461,26 @@ describe("folder and file operations between devices (folders checked too)", () 
         expect(folders(b)).toEqual(["T", "T/New"]);
     });
 
+    it("a note added in a subfolder of a folder deleted meanwhile on another device stays (with both folders)", async () => {
+        // External audit 2026-12-08 (C-01): the parent was said to be removed after the
+        // subfolder was declined. The parent's listing covers the subfolders too.
+        const { make, sync, syncAll, cloud, files } = await setup();
+        const a = await make("A");
+        const b = await make("B");
+        await a.userCreate("Keep.md", "keep");
+        await a.userCreate("P/top.md", "top");
+        await a.userCreate("P/S/one.md", "one");
+        await syncAll([a, b]);
+        await a.ops.rmdir("P", true);
+        await b.userCreate("P/S/two.md", "two on B");
+        await sync(b);
+        await sync(a);
+        await syncAll([a, b]);
+        expect(cloud()).toEqual(["Keep.md", "P/", "P/S/", "P/S/two.md"]);
+        expect(files(a)).toEqual({ "Keep.md": "keep", "P/S/two.md": "two on B" });
+        expect(files(b)).toEqual({ "Keep.md": "keep", "P/S/two.md": "two on B" });
+    });
+
     it("a folder moved into a folder deleted meanwhile on another device stays", async () => {
         const { make, sync, syncAll, cloud, folders } = await setup();
         const a = await make("A");

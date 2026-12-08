@@ -99,18 +99,26 @@ export class DrivePathResolver {
     }
 
     private async findOrCreateAppRoot(): Promise<string> {
-        const query = `name = '${this.http.escapeQueryValue(
+        const byName = `name = '${this.http.escapeQueryValue(
             this.cloudRootFolder,
         )}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-        const response = await this.http.fetchWithAuth(
-            `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id,name,parents)`,
-        );
-        const data = (await response.json()) as DriveFileList;
+        const search = async (query: string): Promise<DriveFile[]> => {
+            const response = await this.http.fetchWithAuth(
+                `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(query)}&fields=files(id,name,parents)`,
+            );
+            return ((await response.json()) as DriveFileList).files ?? [];
+        };
+        // The app root is made at the top of My Drive: one there wins. A folder of
+        // that name elsewhere (a folder inside a vault, a copy in a trash folder) was
+        // otherwise taken for it when Drive listed it first. Elsewhere only when the
+        // user moved the app root away from the top.
+        let found = await search(`${byName} and 'root' in parents`);
+        if (found.length === 0) found = await search(byName);
         // A reset or another lookup may have finished meanwhile
         if (this.appRootId) return this.appRootId;
-        if (data.files && data.files.length > 0) {
-            this.appRootId = data.files[0].id;
-            await this.log(`Found app root(s): ${data.files.length}. Using: ${this.appRootId}`, "system");
+        if (found.length > 0) {
+            this.appRootId = found[0].id;
+            await this.log(`Found app root(s): ${found.length}. Using: ${this.appRootId}`, "system");
         } else {
             this.appRootId = await this.createFolder(this.cloudRootFolder);
             await this.log(`Created fresh app root: ${this.appRootId}`, "system");
@@ -212,62 +220,18 @@ export class DrivePathResolver {
                         "system",
                     );
                 } else {
+                    // Only the app root is searched. A search of the whole Drive found any
+                    // folder of that name this app made: a folder of the same name inside
+                    // another vault, or a copy in a trash folder. It was then moved here
+                    // and taken for the vault (taken away from the vault it was in), and the
+                    // check of a replaced vault folder (beforeVaultRootCreate) was skipped.
                     await this.log(
-                        "Vault folder not found in app root. Performing GLOBAL search...",
+                        "No vault folder in the app root. Creating new vault folder in app root...",
                         "info",
                     );
-                    const globalQuery = `name = '${escapedVaultName}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`;
-                    const globalResp = await this.http.fetchWithAuth(
-                        `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(globalQuery)}&fields=files(id,name,parents,modifiedTime)`,
-                    );
-                    const globalData = (await globalResp.json()) as DriveFileList;
-
-                    if (globalData.files && globalData.files.length > 0) {
-                        await this.log(
-                            `Global search found ${globalData.files.length} possible vaults.`,
-                            "system",
-                        );
-                        globalData.files.sort(
-                            (a, b) =>
-                                new Date(b.modifiedTime).getTime() -
-                                new Date(a.modifiedTime).getTime(),
-                        );
-                        const bestMatch = globalData.files[0];
-                        this.vaultRootId = bestMatch.id;
-                        await this.log(
-                            `Adopting global vault: ${this.vaultRootId} (Parent ID: ${bestMatch.parents?.join(", ")})`,
-                            "system",
-                        );
-
-                        try {
-                            const currentParent = bestMatch.parents?.[0];
-                            if (currentParent && currentParent !== this.appRootId) {
-                                await this.log(
-                                    `Consolidating: Moving manually uploaded vault to ObsidianVaultSyncer...`,
-                                    "system",
-                                );
-                                await this.http.fetchWithAuth(
-                                    `https://www.googleapis.com/drive/v3/files/${this.vaultRootId}?addParents=${this.appRootId}&removeParents=${currentParent}`,
-                                    {
-                                        method: "PATCH",
-                                    },
-                                );
-                            }
-                        } catch (e) {
-                            await this.log(
-                                `Failed to move vault to app root (ignoring): ${String(e)}`,
-                                "warn",
-                            );
-                        }
-                    } else {
-                        await this.log(
-                            "No existing vault found anywhere. Creating new vault folder in app root...",
-                            "info",
-                        );
-                        if (this.beforeVaultRootCreate) await this.beforeVaultRootCreate(await this.foldersInAppRoot());
-                        this.vaultRootId = await this.createFolder(this.vaultName, this.appRootId);
-                        await this.log(`Created new vault root: ${this.vaultRootId}`, "system");
-                    }
+                    if (this.beforeVaultRootCreate) await this.beforeVaultRootCreate(await this.foldersInAppRoot());
+                    this.vaultRootId = await this.createFolder(this.vaultName, this.appRootId);
+                    await this.log(`Created new vault root: ${this.vaultRootId}`, "system");
                 }
 
                 if (!this.vaultRootId) throw new Error("Failed to resolve Vault Root ID");

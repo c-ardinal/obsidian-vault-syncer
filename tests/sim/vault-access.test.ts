@@ -179,8 +179,11 @@ export async function setup() {
         dev.settings.e2eeEnabled = true;
     };
     /** What the unlock dialog does */
-    const unlock = async (x: { dev: SimDevice; engine: KeyedEngine }, password = PASSWORD) =>
-        x.engine.unlockVault(await x.dev.sm.vaultLockService.downloadLockFile(), password);
+    const unlock = async (x: { dev: SimDevice; engine: KeyedEngine }, password = PASSWORD) => {
+        const blob = await x.dev.sm.vaultLockService.downloadLockFile();
+        await x.engine.unlockVault(blob, password);
+        await x.dev.sm.vaultLockService.keepOpenedCopy(blob);
+    };
     type Dev = { dev: SimDevice; engine: KeyedEngine };
     /** The recovery screen: this device's copy goes back, checked against the vault's files first */
     const restoreCopy = async (x: Dev, password = PASSWORD): Promise<"restored" | "mismatch" | "none"> => {
@@ -270,7 +273,7 @@ describe("the vault folder deleted on the cloud (R1)", () => {
         await t.remove(t.vaultFolder()!.id);
         await a.dev.restart();
         await t.rebuild(a, "addon", "new-pw");
-        await a.engine.unlockVault(await a.dev.sm.vaultLockService.downloadLockFile(), "new-pw");
+        await t.unlock(a, "new-pw");
         await t.sync(a.dev);
         const newKey = a.engine.key;
         expect(newKey).not.toBe(oldKey);
@@ -289,6 +292,28 @@ describe("the vault folder deleted on the cloud (R1)", () => {
         for (let i = 0; i < 2; i++) for (const x of [b, a]) await t.sync(x.dev);
         expect(t.keysInVault()["b.md"]).toBe(newKey);
         expect(filesOf(a.dev)).toEqual(filesOf(b.dev));
+    });
+});
+
+describe("the vault-lock written anew elsewhere with a key that does not open the files", () => {
+    // External audit 2026-12-08 (C-03): reading the lock replaced this device's copy
+    // with it, so the copy that still opened the vault was gone on every device
+    // that read the lock afterwards.
+    it("reading it keeps this device's copy; the copy brings the vault back", async () => {
+        const { t, a, b } = await converted();
+        const key = a.engine.key;
+        await b.dev.sm.vaultLockService.uploadLockFile(`LOCK:${key + 7}:other-pw`);
+
+        await a.dev.restart();
+        const cloud = await a.dev.sm.vaultLockService.downloadLockFile();
+        await expect(a.engine.unlockVault(cloud, PASSWORD)).rejects.toThrow("Invalid password");
+        expect(await a.dev.sm.vaultLockService.loadCopy()).toBe(`LOCK:${key}:${PASSWORD}`);
+
+        expect(await t.restoreCopy(a)).toBe("restored");
+        expect(a.engine.key).toBe(key);
+        expect(await a.dev.sm.vaultLockService.downloadLockFile()).toBe(`LOCK:${key}:${PASSWORD}`);
+        for (let i = 0; i < 2; i++) await t.sync(a.dev);
+        expect(new Set(Object.values(t.keysInVault()))).toEqual(new Set([key]));
     });
 });
 
